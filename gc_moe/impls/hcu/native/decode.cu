@@ -54,78 +54,78 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                                     const float* w_scale,
                                     const int32_t* offsets,
                                     __hip_bfloat16* out,
-                                    int K, int N, int max_rows) {
+                                    int K, int N) {
     const int e = blockIdx.x;
-    const int mt = blockIdx.y;
-    const int nt = blockIdx.z;
+    const int nt = blockIdx.y;
     const int start = offsets[e];
     const int end = offsets[e + 1];
-    const int row0 = start + mt * 16;
     const int lane = threadIdx.x;
-
-    DUFragment<accumulator, 16, 16, 32, float> acc{};
-    for (int k = 0; k < K; k += 32) {
-        DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
-        DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
-        du_load_matrix_sync(a, x + (int64_t)row0 * K + k, K);
-        du_load_matrix_sync(b, w + ((int64_t)e * N + nt * 16) * K + k, K);
-        const auto c = acc;
-        du_mma_sync(acc, a, b, c);
-    }
-
     __shared__ float tile[16 * 16];
-    du_store_matrix_sync(tile, acc, 16, mem_row_major);
-    __syncthreads();
-    for (int idx = lane; idx < 256; idx += blockDim.x) {
-        const int r = idx / 16;
-        const int c = idx % 16;
-        const int row = row0 + r;
-        const int col = nt * 16 + c;
-        if (row < end) {
-            const float value = tile[idx] * x_scale[row] *
-                                w_scale[(int64_t)e * N + col];
-            out[(int64_t)row * N + col] = __float2bfloat16(value);
+    for (int row0 = start; row0 < end; row0 += 16) {
+        DUFragment<accumulator, 16, 16, 32, float> acc{};
+        for (int k = 0; k < K; k += 32) {
+            DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
+            DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
+            du_load_matrix_sync(a, x + (int64_t)row0 * K + k, K);
+            du_load_matrix_sync(b, w + ((int64_t)e * N + nt * 16) * K + k, K);
+            const auto c = acc;
+            du_mma_sync(acc, a, b, c);
         }
+        du_store_matrix_sync(tile, acc, 16, mem_row_major);
+        __syncthreads();
+        for (int idx = lane; idx < 256; idx += blockDim.x) {
+            const int r = idx / 16;
+            const int c = idx % 16;
+            const int row = row0 + r;
+            const int col = nt * 16 + c;
+            if (row < end) {
+                const float value = tile[idx] * x_scale[row] *
+                                    w_scale[(int64_t)e * N + col];
+                out[(int64_t)row * N + col] = __float2bfloat16(value);
+            }
+        }
+        __syncthreads();
     }
 }
 
 __global__ void hcu_swiglu_fp8_kernel(const __hip_bfloat16* gate_up,
                                       uint8_t* act, float* act_scale,
-                                      int rows, int intermediate, float clamp) {
-    const int row = blockIdx.x;
-    if (row >= rows) return;
-    const int tid = threadIdx.x;
-    const __hip_bfloat16* src = gate_up + (int64_t)row * 2 * intermediate;
+                                      const int32_t* offsets, int experts,
+                                      int intermediate, float clamp) {
     __shared__ float smem[HCU_THREADS];
-
-    float local = 0.0f;
-    for (int i = tid; i < intermediate; i += blockDim.x) {
-        float gate = __bfloat162float(src[i]);
-        float up = __bfloat162float(src[intermediate + i]);
-        gate = fminf(gate, clamp);
-        up = fmaxf(-clamp, fminf(clamp, up));
-        const float value = (gate / (1.0f + expf(-gate))) * up;
-        local = fmaxf(local, fabsf(value));
-    }
-    smem[tid] = local;
-    __syncthreads();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+    const int total = offsets[experts];
+    for (int row = blockIdx.x; row < total; row += gridDim.x) {
+        const int tid = threadIdx.x;
+        const __hip_bfloat16* src = gate_up + (int64_t)row * 2 * intermediate;
+        float local = 0.0f;
+        for (int i = tid; i < intermediate; i += blockDim.x) {
+            float gate = __bfloat162float(src[i]);
+            float up = __bfloat162float(src[intermediate + i]);
+            gate = fminf(gate, clamp);
+            up = fmaxf(-clamp, fminf(clamp, up));
+            const float value = (gate / (1.0f + expf(-gate))) * up;
+            local = fmaxf(local, fabsf(value));
+        }
+        smem[tid] = local;
         __syncthreads();
-    }
-    const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
-    if (tid == 0) act_scale[row] = s;
-    __syncthreads();
-
-    uint8_t* dst = act + (int64_t)row * intermediate;
-    for (int i = tid; i < intermediate; i += blockDim.x) {
-        float gate = __bfloat162float(src[i]);
-        float up = __bfloat162float(src[intermediate + i]);
-        gate = fminf(gate, clamp);
-        up = fmaxf(-clamp, fminf(clamp, up));
-        const float value = (gate / (1.0f + expf(-gate))) * up;
-        __hip_fp8_e4m3 code(value / s);
-        dst[i] = *reinterpret_cast<uint8_t*>(&code);
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+            __syncthreads();
+        }
+        const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
+        if (tid == 0) act_scale[row] = s;
+        __syncthreads();
+        uint8_t* dst = act + (int64_t)row * intermediate;
+        for (int i = tid; i < intermediate; i += blockDim.x) {
+            float gate = __bfloat162float(src[i]);
+            float up = __bfloat162float(src[intermediate + i]);
+            gate = fminf(gate, clamp);
+            up = fmaxf(-clamp, fminf(clamp, up));
+            const float value = (gate / (1.0f + expf(-gate))) * up;
+            __hip_fp8_e4m3 code(value / s);
+            dst[i] = *reinterpret_cast<uint8_t*>(&code);
+        }
+        __syncthreads();
     }
 }
 
@@ -300,24 +300,25 @@ extern "C" int hcu_quantize_rows_fp8(const void* x, void* out, void* scale,
 
 extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
                             const void* w_scale, const void* offsets, void* out,
-                            int rows, int max_rows, int experts, int k, int n,
-                            hipStream_t stream) {
-    if (rows <= 0) return 0;
-    const dim3 grid(experts, (max_rows + 15) / 16, (n + 15) / 16);
+                            int experts, int k, int n, hipStream_t stream) {
+    if (experts <= 0 || n <= 0) return 0;
+    const dim3 grid(experts, (n + 15) / 16);
     hcu_fp8_gemm_kernel<<<grid, HCU_MMA_THREADS, 0, stream>>>(
         (const __hip_fp8_e4m3*)x, (const float*)x_scale,
         (const __hip_fp8_e4m3*)w, (const float*)w_scale,
-        (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, max_rows);
+        (const int32_t*)offsets, (__hip_bfloat16*)out, k, n);
     return (int)hipGetLastError();
 }
 
 extern "C" int hcu_swiglu_fp8(const void* gate_up, void* act, void* act_scale,
-                              int rows, int intermediate, float clamp,
+                              const void* offsets, int experts, int max_routes,
+                              int intermediate, float clamp,
                               hipStream_t stream) {
-    if (rows <= 0) return 0;
-    hcu_swiglu_fp8_kernel<<<rows, HCU_THREADS, 0, stream>>>(
+    if (max_routes <= 0) return 0;
+    const int blocks = max_routes < 256 ? max_routes : 256;
+    hcu_swiglu_fp8_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
         (const __hip_bfloat16*)gate_up, (uint8_t*)act, (float*)act_scale,
-        rows, intermediate, clamp);
+        (const int32_t*)offsets, experts, intermediate, clamp);
     return (int)hipGetLastError();
 }
 
@@ -446,33 +447,124 @@ extern "C" int hcu_wait_done(void* my_flags, void* peer_flags, int rank,
     return (int)hipGetLastError();
 }
 
+__global__ void hcu_gather_ids_kernel(int* const* peers, int* local,
+                                      int ranks, int count) {
+    const int rank = blockIdx.x;
+    for (int i = threadIdx.x; i < count; i += blockDim.x)
+        local[rank * count + i] = peers[rank][i];
+}
+
+extern "C" int hcu_gather_ids(void** peers, void* local, int ranks, int count,
+                              hipStream_t stream) {
+    if (ranks <= 0 || count <= 0) return 0;
+    hcu_gather_ids_kernel<<<ranks, 256, 0, stream>>>(
+        (int* const*)peers, (int*)local, ranks, count);
+    return (int)hipGetLastError();
+}
+
+__global__ void hcu_count_routes_kernel(const int* ids, int rank, int e_local,
+                                        int ranks, int capacity, int topk,
+                                        int* counts) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = ranks * capacity * topk;
+    if (idx >= total) return;
+    const int expert = ids[idx];
+    const int low = rank * e_local;
+    if (expert >= low && expert < low + e_local)
+        atomicAdd(&counts[expert - low], 1);
+}
+
+extern "C" int hcu_count_routes(const void* ids, void* counts, int rank,
+                                int e_local, int ranks, int capacity,
+                                int topk, hipStream_t stream) {
+    const int total = ranks * capacity * topk;
+    if (total <= 0) return 0;
+    hcu_count_routes_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        (const int*)ids, rank, e_local, ranks, capacity, topk, (int*)counts);
+    return (int)hipGetLastError();
+}
+
+__global__ void hcu_prefix_offsets_kernel(const int* counts, int* offsets,
+                                          int* cursor, int experts) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    int acc = 0;
+    for (int e = 0; e < experts; ++e) {
+        offsets[e] = acc;
+        cursor[e] = acc;
+        acc += counts[e];
+    }
+    offsets[experts] = acc;
+}
+
+extern "C" int hcu_prefix_offsets(const void* counts, void* offsets,
+                                  void* cursor, int experts,
+                                  hipStream_t stream) {
+    hcu_prefix_offsets_kernel<<<1, 1, 0, stream>>>(
+        (const int*)counts, (int*)offsets, (int*)cursor, experts);
+    return (int)hipGetLastError();
+}
+
+__global__ void hcu_build_routes_kernel(const int* ids, int* cursor,
+                                        int* route_src, int* route_token,
+                                        int* route_slot, int rank, int e_local,
+                                        int ranks, int capacity, int topk) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = ranks * capacity * topk;
+    if (idx >= total) return;
+    const int expert = ids[idx];
+    const int low = rank * e_local;
+    if (expert < low || expert >= low + e_local) return;
+    const int row = idx / topk;
+    const int source = row / capacity;
+    const int token = row - source * capacity;
+    const int slot = idx - row * topk;
+    const int pos = atomicAdd(&cursor[expert - low], 1);
+    route_src[pos] = source;
+    route_token[pos] = token;
+    route_slot[pos] = slot;
+}
+
+extern "C" int hcu_build_routes(const void* ids, void* cursor, void* route_src,
+                                void* route_token, void* route_slot, int rank,
+                                int e_local, int ranks, int capacity, int topk,
+                                hipStream_t stream) {
+    const int total = ranks * capacity * topk;
+    if (total <= 0) return 0;
+    hcu_build_routes_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        (const int*)ids, (int*)cursor, (int*)route_src, (int*)route_token,
+        (int*)route_slot, rank, e_local, ranks, capacity, topk);
+    return (int)hipGetLastError();
+}
+
 __global__ void hcu_gather_rows_fp8_kernel(const __hip_bfloat16* const* peers,
                                            const int32_t* route_src,
                                            const int32_t* route_token,
+                                           const int32_t* offsets, int experts,
                                            uint8_t* out, float* scale,
-                                           int rows, int hidden) {
-    const int row = blockIdx.x;
-    if (row >= rows) return;
-    const int tid = threadIdx.x;
-    const __hip_bfloat16* src =
-        peers[route_src[row]] + (int64_t)route_token[row] * hidden;
+                                           int hidden) {
     __shared__ float smem[HCU_THREADS];
-    float local = 0.0f;
-    for (int i = tid; i < hidden; i += blockDim.x)
-        local = fmaxf(local, fabsf(__bfloat162float(src[i])));
-    smem[tid] = local;
-    __syncthreads();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+    const int total = offsets[experts];
+    for (int row = blockIdx.x; row < total; row += gridDim.x) {
+        const int tid = threadIdx.x;
+        const __hip_bfloat16* src =
+            peers[route_src[row]] + (int64_t)route_token[row] * hidden;
+        float local = 0.0f;
+        for (int i = tid; i < hidden; i += blockDim.x)
+            local = fmaxf(local, fabsf(__bfloat162float(src[i])));
+        smem[tid] = local;
         __syncthreads();
-    }
-    const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
-    if (tid == 0) scale[row] = s;
-    __syncthreads();
-    uint8_t* dst = out + (int64_t)row * hidden;
-    for (int i = tid; i < hidden; i += blockDim.x) {
-        __hip_fp8_e4m3 code(__bfloat162float(src[i]) / s);
-        dst[i] = *reinterpret_cast<uint8_t*>(&code);
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+            __syncthreads();
+        }
+        const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
+        if (tid == 0) scale[row] = s;
+        __syncthreads();
+        uint8_t* dst = out + (int64_t)row * hidden;
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            __hip_fp8_e4m3 code(__bfloat162float(src[i]) / s);
+            dst[i] = *reinterpret_cast<uint8_t*>(&code);
+        }
     }
 }
 
@@ -481,17 +573,19 @@ __global__ void hcu_scatter_contrib_kernel(float* const* peers,
                                            const int32_t* route_src,
                                            const int32_t* route_token,
                                            const int32_t* route_slot,
+                                           const int32_t* offsets, int experts,
                                            int owner, int capacity, int topk,
-                                           int hidden, int rows) {
-    const int row = blockIdx.x;
-    if (row >= rows) return;
-    const int tid = threadIdx.x;
-    float* dst = peers[route_src[row]] +
-        ((((int64_t)owner * capacity + route_token[row]) * topk +
-          route_slot[row]) * hidden);
-    const __hip_bfloat16* src = down + (int64_t)row * hidden;
-    for (int i = tid; i < hidden; i += blockDim.x)
-        dst[i] = __bfloat162float(src[i]);
+                                           int hidden) {
+    const int total = offsets[experts];
+    for (int row = blockIdx.x; row < total; row += gridDim.x) {
+        const int tid = threadIdx.x;
+        float* dst = peers[route_src[row]] +
+            ((((int64_t)owner * capacity + route_token[row]) * topk +
+              route_slot[row]) * hidden);
+        const __hip_bfloat16* src = down + (int64_t)row * hidden;
+        for (int i = tid; i < hidden; i += blockDim.x)
+            dst[i] = __bfloat162float(src[i]);
+    }
 }
 
 __global__ void hcu_combine_owners_kernel(const float* contrib,
@@ -516,28 +610,33 @@ __global__ void hcu_combine_owners_kernel(const float* contrib,
 }
 
 extern "C" int hcu_gather_rows_fp8(void** peers, const void* route_src,
-                                   const void* route_token, void* out,
-                                   void* scale, int rows, int hidden,
+                                   const void* route_token, const void* offsets,
+                                   int experts, void* out, void* scale,
+                                   int max_routes, int hidden,
                                    hipStream_t stream) {
-    if (rows <= 0) return 0;
-    hcu_gather_rows_fp8_kernel<<<rows, HCU_THREADS, 0, stream>>>(
+    if (max_routes <= 0) return 0;
+    const int blocks = max_routes < 256 ? max_routes : 256;
+    hcu_gather_rows_fp8_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
         (const __hip_bfloat16* const*)peers, (const int32_t*)route_src,
-        (const int32_t*)route_token, (uint8_t*)out, (float*)scale,
-        rows, hidden);
+        (const int32_t*)route_token, (const int32_t*)offsets, experts,
+        (uint8_t*)out, (float*)scale, hidden);
     return (int)hipGetLastError();
 }
 
 extern "C" int hcu_scatter_contrib(void** peers, const void* down,
                                    const void* route_src,
                                    const void* route_token,
-                                   const void* route_slot, int owner,
-                                   int capacity, int topk, int hidden, int rows,
+                                   const void* route_slot, const void* offsets,
+                                   int experts, int owner, int capacity,
+                                   int topk, int hidden, int max_routes,
                                    hipStream_t stream) {
-    if (rows <= 0) return 0;
-    hcu_scatter_contrib_kernel<<<rows, HCU_THREADS, 0, stream>>>(
+    if (max_routes <= 0) return 0;
+    const int blocks = max_routes < 256 ? max_routes : 256;
+    hcu_scatter_contrib_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
         (float* const*)peers, (const __hip_bfloat16*)down,
         (const int32_t*)route_src, (const int32_t*)route_token,
-        (const int32_t*)route_slot, owner, capacity, topk, hidden, rows);
+        (const int32_t*)route_slot, (const int32_t*)offsets, experts, owner,
+        capacity, topk, hidden);
     return (int)hipGetLastError();
 }
 

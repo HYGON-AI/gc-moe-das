@@ -24,18 +24,17 @@ def _stream(device):
 
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
-                          offsets, rows_total, max_rows):
-    if rows_total == 0:
-        return None
+                          offsets):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
     hidden = sym_buffer.hidden
     intermediate = sym_buffer.intermediate_hidden
     local_experts = sym_buffer.layout.local_experts
+    max_routes = sym_buffer._native_route_src.numel()
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
-    gate_up = sym_buffer._native_gate_up[:rows_total]
+    gate_up = sym_buffer._native_gate_up
     _check(lib, lib.hcu_fp8_gemm(
         ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
@@ -43,18 +42,19 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(l1_weights[1].data_ptr()),
         ctypes.c_void_p(offsets_device.data_ptr()),
         ctypes.c_void_p(gate_up.data_ptr()),
-        rows_total, max_rows, local_experts, hidden, 2 * intermediate,
-        stream), 'l1 gemm')
+        local_experts, hidden, 2 * intermediate, stream), 'l1 gemm')
 
-    act_q = sym_buffer._native_act_q[:rows_total]
-    act_scale = sym_buffer._native_act_scale[:rows_total]
+    act_q = sym_buffer._native_act_q
+    act_scale = sym_buffer._native_act_scale
     _check(lib, lib.hcu_swiglu_fp8(
         ctypes.c_void_p(gate_up.data_ptr()),
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
-        rows_total, intermediate, float(activation_clamp), stream), 'swiglu')
+        ctypes.c_void_p(offsets_device.data_ptr()),
+        local_experts, max_routes, intermediate, float(activation_clamp),
+        stream), 'swiglu')
 
-    down = sym_buffer._native_down[:rows_total]
+    down = sym_buffer._native_down
     _check(lib, lib.hcu_fp8_gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
@@ -62,13 +62,12 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(l2_weights[1].data_ptr()),
         ctypes.c_void_p(offsets_device.data_ptr()),
         ctypes.c_void_p(down.data_ptr()),
-        rows_total, max_rows, local_experts, intermediate, hidden,
-        stream), 'l2 gemm')
+        local_experts, intermediate, hidden, stream), 'l2 gemm')
     return down
 
 
 def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
-                 x_grouped, offsets, rows_total, max_rows):
+                 x_grouped, offsets, rows_total):
     if rows_total == 0:
         return None
     lib = sym_buffer._native_lib
@@ -79,7 +78,7 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
         rows_total, sym_buffer.hidden, stream), 'quantize x')
     return _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights,
-                                 activation_clamp, offsets, rows_total, max_rows)
+                                 activation_clamp, offsets)
 
 
 def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
@@ -151,7 +150,7 @@ def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, st
 
     down = _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
                         x_grouped if rows_total else None,
-                        offsets, rows_total, max_rows)
+                        offsets, rows_total)
 
     contrib = sym_buffer._native_contrib
     contrib.zero_()
@@ -226,7 +225,7 @@ def _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, s
 
     down = _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
                         x_grouped if rows_total else None,
-                        offsets, rows_total, max_rows)
+                        offsets, rows_total)
 
     contrib = sym_buffer._native_contrib
     contrib.zero_()
@@ -259,57 +258,20 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     device = sym_buffer.device
     lib = sym_buffer._native_lib
     stream = _stream(device)
-    comm = sym_buffer._comm
+    max_routes = sym_buffer._native_route_src.numel()
 
     state.x_all.zero_()
     if tokens:
         state.x_all[:tokens].copy_(sym_buffer.x[:tokens])
     state.contrib.zero_()
-
-    ids = sym_buffer.topk_idx
-    count = torch.tensor([tokens], dtype=torch.int32, device=device)
-    ids_g = [torch.empty_like(ids) for _ in range(ranks)]
-    count_g = [torch.empty_like(count) for _ in range(ranks)]
-    dist.all_gather(ids_g, ids, group=comm)
-    dist.all_gather(count_g, count, group=comm)
-    counts_tokens = torch.cat(count_g).cpu().tolist()
-
-    low = rank * local_experts
-    high = low + local_experts
-    src_parts, tok_parts, slot_parts, exp_parts = [], [], [], []
-    for source, count_r in enumerate(counts_tokens):
-        if count_r == 0:
-            continue
-        ids_r = ids_g[source][:count_r]
-        valid = (ids_r >= low) & (ids_r < high)
-        coords = valid.nonzero(as_tuple=False)
-        if coords.numel() == 0:
-            continue
-        rows, slots = coords[:, 0], coords[:, 1]
-        src_parts.append(torch.full((rows.numel(),), source, dtype=torch.int64, device=device))
-        tok_parts.append(rows)
-        slot_parts.append(slots)
-        exp_parts.append(ids_r[rows, slots] - low)
-
-    if src_parts:
-        src = torch.cat(src_parts)
-        tok = torch.cat(tok_parts)
-        slot = torch.cat(slot_parts)
-        exp = torch.cat(exp_parts)
-        order = torch.argsort(exp, stable=True)
-        src, tok, slot, exp = src[order], tok[order], slot[order], exp[order]
-        counts_cpu = torch.bincount(exp.cpu(), minlength=local_experts)
-        counts = counts_cpu.to(device)
-        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
-        offsets[1:] = counts_cpu.cumsum(0).to(torch.int32)
-        rows_total = src.numel()
-        max_rows = int(counts_cpu.max().item())
-    else:
-        src = tok = slot = None
-        counts = torch.zeros(local_experts, dtype=torch.int64, device=device)
-        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
-        rows_total = 0
-        max_rows = 0
+    ids_pad = sym_buffer._native_ids_pad
+    ids_pad.fill_(-1)
+    if tokens:
+        ids_pad[:tokens, :topk].copy_(
+            sym_buffer.topk_idx[:tokens, :topk].to(torch.int32))
+    invalid = (ids_pad < 0) | (ids_pad >= sym_buffer.num_experts)
+    ids_pad[invalid] = -1
+    state.ids_all.copy_(ids_pad)
 
     state.epoch += 1
     _check(lib, lib.hcu_publish_wait(
@@ -317,36 +279,54 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(state.peer_flags.data_ptr()),
         rank, ranks, state.epoch, stream), 'publish wait')
 
-    down = None
-    if rows_total:
-        src32 = src.to(torch.int32)
-        tok32 = tok.to(torch.int32)
-        slot32 = slot.to(torch.int32)
-        _check(lib, lib.hcu_gather_rows_fp8(
-            ctypes.c_void_p(state.peer_x.data_ptr()),
-            ctypes.c_void_p(src32.data_ptr()),
-            ctypes.c_void_p(tok32.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
-            rows_total, hidden, stream), 'gather rows')
-        down = _run_experts_from_fp8(
-            sym_buffer, l1_weights, l2_weights, activation_clamp,
-            offsets, rows_total, max_rows)
-        if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':
-            torch.cuda.synchronize()
-            print(f'[ipc rank {rank}] xfp8={sym_buffer._native_x[:rows_total].max().item()} '
-                  f'xscale={sym_buffer._native_x_scale[:rows_total].max().item():.3e} '
-                  f'gate={sym_buffer._native_gate_up[:rows_total].abs().max().item():.3e} '
-                  f'act={sym_buffer._native_act_q[:rows_total].max().item()} '
-                  f'down={down.abs().max().item():.3e}', flush=True)
-        _check(lib, lib.hcu_scatter_contrib(
-            ctypes.c_void_p(state.peer_contrib.data_ptr()),
-            ctypes.c_void_p(down.data_ptr()),
-            ctypes.c_void_p(src32.data_ptr()),
-            ctypes.c_void_p(tok32.data_ptr()),
-            ctypes.c_void_p(slot32.data_ptr()),
-            rank, capacity, topk, hidden, rows_total, stream), 'scatter')
+    _check(lib, lib.hcu_gather_ids(
+        ctypes.c_void_p(state.peer_ids.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        ranks, capacity * topk, stream), 'gather ids')
 
+    counts = sym_buffer._native_route_counts
+    offsets = sym_buffer._native_route_offsets
+    cursor = sym_buffer._native_route_cursor
+    counts.zero_()
+    _check(lib, lib.hcu_count_routes(
+        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        ctypes.c_void_p(counts.data_ptr()),
+        rank, local_experts, ranks, capacity, topk, stream), 'count routes')
+    _check(lib, lib.hcu_prefix_offsets(
+        ctypes.c_void_p(counts.data_ptr()),
+        ctypes.c_void_p(offsets.data_ptr()),
+        ctypes.c_void_p(cursor.data_ptr()),
+        local_experts, stream), 'prefix offsets')
+    _check(lib, lib.hcu_build_routes(
+        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        ctypes.c_void_p(cursor.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+        rank, local_experts, ranks, capacity, topk, stream), 'build routes')
+
+    _check(lib, lib.hcu_gather_rows_fp8(
+        ctypes.c_void_p(state.peer_x.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
+        ctypes.c_void_p(offsets.data_ptr()),
+        local_experts,
+        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+        max_routes, hidden, stream), 'gather rows')
+
+    down = _run_experts_from_fp8(
+        sym_buffer, l1_weights, l2_weights, activation_clamp, offsets)
+
+    _check(lib, lib.hcu_scatter_contrib(
+        ctypes.c_void_p(state.peer_contrib.data_ptr()),
+        ctypes.c_void_p(down.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+        ctypes.c_void_p(offsets.data_ptr()),
+        local_experts, rank, capacity, topk, hidden, max_routes, stream),
+        'scatter')
     _check(lib, lib.hcu_wait_done(
         ctypes.c_void_p(state.flags.data_ptr()),
         ctypes.c_void_p(state.peer_flags.data_ptr()),
@@ -359,16 +339,14 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(y.data_ptr()),
             tokens, topk, hidden, ranks, capacity, stream), 'combine')
     if stats is not None:
-        stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+        stats.add_(counts.to(dtype=stats.dtype))
     if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':
         torch.cuda.synchronize()
-        print(f'[ipc rank {rank}] counts={counts_tokens} rows={rows_total} '
+        print(f'[ipc rank {rank}] counts={counts.tolist()} '
+              f'offsets={offsets.tolist()} '
               f'xmax={state.x_all.abs().max().item():.3e} '
               f'contrib={state.contrib.abs().max().item():.3e} '
-              f'peer0={int(state.peer_contrib[0].item())} '
-              f'local={state.contrib.data_ptr()} '
               f'out={y.abs().max().item():.3e}', flush=True)
-
 
 def decode(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     if sym_buffer._ipc_state is not None:

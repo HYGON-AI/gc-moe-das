@@ -51,9 +51,11 @@ class State:
     x_all: torch.Tensor
     contrib: torch.Tensor
     flags: torch.Tensor
+    ids_all: torch.Tensor
     peer_x: torch.Tensor
     peer_contrib: torch.Tensor
     peer_flags: torch.Tensor
+    peer_ids: torch.Tensor
     allocator: object
     pools: list
     opened: list
@@ -77,13 +79,16 @@ def setup(sym_buffer):
                         torch.float32, device, pools)
     flags = _uncached(allocator, (2,), torch.int32, device, pools)
     flags.zero_()
+    ids_all = _uncached(allocator, (capacity, topk), torch.int32, device, pools)
     peer_x, opened = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
     peer_contrib, o = _exchange(lib, contrib, ranks, rank, sym_buffer.group, device)
     opened += o
     peer_flags, o = _exchange(lib, flags, ranks, rank, sym_buffer.group, device)
     opened += o
-    state = State(lib, x_all, contrib, flags, peer_x, peer_contrib, peer_flags,
-                  allocator, pools, opened)
+    peer_ids, o = _exchange(lib, ids_all, ranks, rank, sym_buffer.group, device)
+    opened += o
+    state = State(lib, x_all, contrib, flags, ids_all, peer_x, peer_contrib,
+                  peer_flags, peer_ids, allocator, pools, opened)
     sym_buffer._ipc_state = state
     return state
 
@@ -99,8 +104,10 @@ def destroy(state):
     state.x_all = None
     state.contrib = None
     state.flags = None
+    state.ids_all = None
     state.peer_x = None
     state.peer_contrib = None
     state.peer_flags = None
+    state.peer_ids = None
     state.pools.clear()
     state.opened.clear()

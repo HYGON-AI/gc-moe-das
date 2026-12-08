@@ -57,12 +57,14 @@ Mirrors the PPU structure with our own kernels:
   pointers.  Expert contributions are scattered into each source rank's peer
   buffer and combined locally.
 - `moe.py`: route construction, local expert launch, scatter and combine.
-  Top-k ids are exchanged through the RCCL subgroup used for metadata; the
-  activation rows and contributions move over HIP IPC.  Synchronization uses
+  Top-k ids are published in an uncached IPC buffer; route counting, prefix
+  offsets and route construction run entirely in HIP kernels on the device.
+  Activation rows and contributions move over HIP IPC.  Synchronization uses
   a per-rank uncached epoch flag array: `publish_wait` sets the local ready
   epoch with system-scope release and spins on peer ready epochs, and
-  `wait_done` does the same for scattered contributions.  There is no host
-  barrier or `torch.cuda.synchronize` on the decode path.
+  `wait_done` does the same for scattered contributions.  The decode path has
+  no host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
+  RCCL metadata exchange.
 
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
@@ -153,10 +155,11 @@ hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
 ```
 
 All ranks must call decode in the same order.  The native backend uses HIP IPC
-buffers and device epoch flags for publish and contribution readiness; the
-current route bookkeeping still uses RCCL metadata and a host-side tile bound,
-so graph capture is not supported.  The shared-expert path dequantizes E4M3
-weights once per weight pointer and runs BF16 GEMMs on the same stream.
+buffers, device epoch flags and device-built route tables for publish,
+dispatch and contribution readiness; there is no host read-back or host
+barrier on the decode path.  Graph capture is not supported yet.  The
+shared-expert path dequantizes E4M3 weights once per weight pointer and runs
+BF16 GEMMs on the same stream.
 
 ## Validated results
 
@@ -170,7 +173,7 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 3.05 / 5.60 / 12.23 / 22.76 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 8-expert latency | 1.43 / 3.16 / 11.77 / 23.27 ms at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert latency | ~43 ms at 1-64 tokens |
 
 The native backend is a first correct PPU-style kernel; the current FP8 GEMM

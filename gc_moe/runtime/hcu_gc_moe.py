@@ -74,12 +74,6 @@ class HCUGCSymmBuffer:
         self._cache_dir = Path(cache_dir or Path.home() / '.cache/gc_moe/hcu').expanduser().resolve()
         self._comm = group
         self._gpu_comm = False
-        if self.backend == 'native' and dist.is_nccl_available():
-            if dist.get_backend(group) == 'nccl':
-                self._gpu_comm = True
-            else:
-                self._comm = dist.new_group(backend='nccl')
-                self._gpu_comm = True
 
         device = self._device
         self._mega = None
@@ -94,6 +88,14 @@ class HCUGCSymmBuffer:
         self._native_act_q = None
         self._native_act_scale = None
         self._native_down = None
+        self._native_ids_pad = None
+        self._native_ids_g = None
+        self._native_route_counts = None
+        self._native_route_offsets = None
+        self._native_route_cursor = None
+        self._native_route_src = None
+        self._native_route_token = None
+        self._native_route_slot = None
         self._ipc_state = None
 
         if self.backend == 'deepgemm':
@@ -112,8 +114,8 @@ class HCUGCSymmBuffer:
                 device=(device if self._gpu_comm else 'cpu'))
             self._native_local_contrib = torch.empty(
                 (capacity, num_topk, hidden), dtype=torch.float32, device=device)
-            self._native_x = torch.empty((max_routes, hidden), dtype=torch.uint8, device=device)
-            self._native_x_scale = torch.empty((max_routes,), dtype=torch.float32, device=device)
+            self._native_x = torch.empty((max_routes + 16, hidden), dtype=torch.uint8, device=device)
+            self._native_x_scale = torch.empty((max_routes + 16,), dtype=torch.float32, device=device)
             self._native_gate_up = torch.empty(
                 (max_routes, 2 * intermediate_hidden), dtype=torch.bfloat16, device=device)
             self._native_act = torch.empty(
@@ -124,6 +126,22 @@ class HCUGCSymmBuffer:
                 (max_routes,), dtype=torch.float32, device=device)
             self._native_down = torch.empty(
                 (max_routes, hidden), dtype=torch.bfloat16, device=device)
+            self._native_ids_pad = torch.full(
+                (capacity, num_topk), -1, dtype=torch.int32, device=device)
+            self._native_ids_g = torch.empty(
+                (ranks, capacity, num_topk), dtype=torch.int32, device=device)
+            self._native_route_counts = torch.empty(
+                (self.layout.local_experts,), dtype=torch.int32, device=device)
+            self._native_route_offsets = torch.empty(
+                (self.layout.local_experts + 1,), dtype=torch.int32, device=device)
+            self._native_route_cursor = torch.empty(
+                (self.layout.local_experts,), dtype=torch.int32, device=device)
+            self._native_route_src = torch.empty(
+                (max_routes,), dtype=torch.int32, device=device)
+            self._native_route_token = torch.empty(
+                (max_routes,), dtype=torch.int32, device=device)
+            self._native_route_slot = torch.empty(
+                (max_routes,), dtype=torch.int32, device=device)
             from ..impls.hcu.native import ipc
             self._ipc_state = ipc.setup(self)
 
