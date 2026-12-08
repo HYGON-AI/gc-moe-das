@@ -1,15 +1,24 @@
 """Workspace ownership and stream resources for HCU gfx938 GC MoE.
 
-The symmetric buffer and peer mappings are owned by ``deepgemm.mega`` (HIP
-IPC on a single node, HIP fabric on a supernode).  GC MoE keeps its own
-caller-staged activation/top-k tensors so the public contract stays close to
-the PPU workspace.
+Two compute backends share this workspace contract:
+
+* ``deepgemm`` (default) owns the peer-visible buffer and launches the
+  DeepGEMM MegaMoE W4A8 kernel.
+* ``native`` runs the PPU-style dispatch -> local expert -> combine path with
+  the HIP kernels compiled from ``impls/hcu/native/decode.cu``.
+
+The backend is selected with ``GC_MOE_HCU_BACKEND`` before weights are packed
+and before the workspace is created.
 """
+
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
 from ..impls.hcu import mega
+from ..impls.hcu.backend import selected_backend
+from ..impls.hcu.native import loader as native_loader
 from ..layout.hcu_gc_moe import HCUBufferLayout, check_weight_dimensions
 
 
@@ -18,7 +27,7 @@ def _align(value: int, alignment: int) -> int:
 
 
 class HCUGCSymmBuffer:
-    """Caller-staged inputs plus the DeepGEMM W4A8 symmetric workspace."""
+    """Caller-staged inputs plus the selected HCU decode workspace."""
 
     def __init__(self, group, num_experts, num_max_tokens_per_rank, num_topk,
                  hidden, intermediate_hidden, activation='swiglu', num_shared_experts=0,
@@ -58,17 +67,66 @@ class HCUGCSymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.routed_precision = routed_precision
         self.graph_safe = bool(graph_safe)
+        self.backend = selected_backend()
         self._device = torch.device('cuda', torch.cuda.current_device())
         self.layout = HCUBufferLayout(ranks, num_experts, capacity, num_topk,
                                       hidden, intermediate_hidden)
-
-        # DeepGEMM owns the peer-visible buffer.  Pad the capacity so the
-        # launcher's token alignment is independent of the caller's bound.
-        self._mega_capacity = _align(capacity, 64)
-        self._mega = mega.create_buffer(group, num_experts, self._mega_capacity,
-                                        num_topk, hidden, intermediate_hidden)
+        self._cache_dir = Path(cache_dir or Path.home() / '.cache/gc_moe/hcu').expanduser().resolve()
+        self._comm = group
+        self._gpu_comm = False
+        if self.backend == 'native' and dist.is_nccl_available():
+            if dist.get_backend(group) == 'nccl':
+                self._gpu_comm = True
+            else:
+                self._comm = dist.new_group(backend='nccl')
+                self._gpu_comm = True
 
         device = self._device
+        self._mega = None
+        self._mega_capacity = None
+        self._native_lib = None
+        self._native_contrib = None
+        self._native_local_contrib = None
+        self._native_x = None
+        self._native_x_scale = None
+        self._native_gate_up = None
+        self._native_act = None
+        self._native_act_q = None
+        self._native_act_scale = None
+        self._native_down = None
+        self._ipc_state = None
+
+        if self.backend == 'deepgemm':
+            # DeepGEMM owns the peer-visible buffer.  Pad the capacity so the
+            # launcher's token alignment is independent of the caller's bound.
+            self._mega_capacity = _align(capacity, 64)
+            self._mega = mega.create_buffer(group, num_experts, self._mega_capacity,
+                                            num_topk, hidden, intermediate_hidden)
+        else:
+            max_routes = capacity * ranks * num_topk
+            self._native_lib = native_loader.load(self._cache_dir)
+            # The all-reduce stays on the host because the accuracy suite uses
+            # gloo; the per-rank local slice is copied to the GPU for combine.
+            self._native_contrib = torch.zeros(
+                (ranks, capacity, num_topk, hidden), dtype=torch.float32,
+                device=(device if self._gpu_comm else 'cpu'))
+            self._native_local_contrib = torch.empty(
+                (capacity, num_topk, hidden), dtype=torch.float32, device=device)
+            self._native_x = torch.empty((max_routes, hidden), dtype=torch.uint8, device=device)
+            self._native_x_scale = torch.empty((max_routes,), dtype=torch.float32, device=device)
+            self._native_gate_up = torch.empty(
+                (max_routes, 2 * intermediate_hidden), dtype=torch.bfloat16, device=device)
+            self._native_act = torch.empty(
+                (max_routes, intermediate_hidden), dtype=torch.bfloat16, device=device)
+            self._native_act_q = torch.empty(
+                (max_routes, intermediate_hidden), dtype=torch.uint8, device=device)
+            self._native_act_scale = torch.empty(
+                (max_routes,), dtype=torch.float32, device=device)
+            self._native_down = torch.empty(
+                (max_routes, hidden), dtype=torch.bfloat16, device=device)
+            from ..impls.hcu.native import ipc
+            self._ipc_state = ipc.setup(self)
+
         self.x = torch.empty((capacity, hidden), dtype=torch.bfloat16, device=device)
         self.topk_idx = torch.full((capacity, num_topk), -1, dtype=torch.int64, device=device)
         self.topk_weights = torch.zeros((capacity, num_topk), dtype=torch.float32, device=device)
@@ -102,3 +160,17 @@ class HCUGCSymmBuffer:
         self.shared_x = None
         self.shared_x_sf = None
         self._se_cache = None
+        self._native_lib = None
+        self._native_contrib = None
+        self._native_local_contrib = None
+        self._native_x = None
+        self._native_x_scale = None
+        self._native_gate_up = None
+        self._native_act = None
+        self._native_act_q = None
+        self._native_act_scale = None
+        self._native_down = None
+        state, self._ipc_state = self._ipc_state, None
+        if state is not None:
+            from ..impls.hcu.native import ipc
+            ipc.destroy(state)

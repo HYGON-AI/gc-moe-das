@@ -21,6 +21,7 @@ class HCUValidatedCall:
     tokens: int
     bound: int
     clamp: float
+    backend: str
     routed_l1: WeightPair
     routed_l2: WeightPair
     shared: SharedWeights | None
@@ -31,14 +32,17 @@ def get_symm_buffer_for_gc_moe_hcu(*args, **kwargs):
     return HCUGCSymmBuffer(*args, **kwargs)
 
 
-def _routed_weight(pair, experts, n, k, device):
+def _routed_weight(pair, experts, n, k, device, backend):
     if (not isinstance(pair, (tuple, list)) or len(pair) != 2
             or any(not isinstance(tensor, torch.Tensor) for tensor in pair)):
-        raise ValueError('expected (packed u4 weight, per-channel scale) pairs')
+        raise ValueError('expected (packed weight, per-channel scale) pairs')
     packed, scale = pair
-    if packed.dtype not in (torch.int8, torch.uint8):
-        raise ValueError('HCU routed weights must be packed INT4 bytes')
-    check_tensor(packed, (experts, n, k // 2), packed.dtype, device)
+    if backend == 'native':
+        check_tensor(packed, (experts, n, k), torch.uint8, device)
+    else:
+        if packed.dtype not in (torch.int8, torch.uint8):
+            raise ValueError('DeepGEMM routed weights need packed int8/uint8 bytes')
+        check_tensor(packed, (experts, n, k // 2), packed.dtype, device)
     check_tensor(scale, (experts, n), torch.float32, device)
     return packed, scale
 
@@ -59,7 +63,11 @@ def _shared_weight(pair, n, k, device):
 def validate_call(y, l1_weights, l2_weights, sym_buffer, stats, recipe, activation,
                   activation_clamp, num_tokens_bound, shared_l1_weights,
                   shared_l2_weights, shared_recipe, *, routed_precision) -> HCUValidatedCall:
-    if not isinstance(sym_buffer, HCUGCSymmBuffer) or sym_buffer._mega is None:
+    if not isinstance(sym_buffer, HCUGCSymmBuffer):
+        raise ValueError('expected a live HCU workspace')
+    if sym_buffer.backend == 'deepgemm' and sym_buffer._mega is None:
+        raise ValueError('expected a live HCU workspace')
+    if sym_buffer.backend == 'native' and sym_buffer._native_lib is None:
         raise ValueError('expected a live HCU workspace')
     if sym_buffer.routed_precision != routed_precision:
         raise ValueError('workspace routed precision differs from the requested operator')
@@ -83,11 +91,12 @@ def validate_call(y, l1_weights, l2_weights, sym_buffer, stats, recipe, activati
 
     hidden, intermediate = sym_buffer.hidden, sym_buffer.intermediate_hidden
     experts = sym_buffer.layout.local_experts
+    backend = sym_buffer.backend
     check_tensor(y, (tokens, hidden), torch.bfloat16, device)
     if stats is not None:
         check_tensor(stats, (experts,), torch.int32, device)
-    routed_l1 = _routed_weight(l1_weights, experts, 2 * intermediate, hidden, device)
-    routed_l2 = _routed_weight(l2_weights, experts, hidden, intermediate, device)
+    routed_l1 = _routed_weight(l1_weights, experts, 2 * intermediate, hidden, device, backend)
+    routed_l2 = _routed_weight(l2_weights, experts, hidden, intermediate, device, backend)
 
     shared = shared_l1_weights is not None
     if shared != (shared_l2_weights is not None) or (shared and sym_buffer.shared_x is None):
@@ -100,7 +109,7 @@ def validate_call(y, l1_weights, l2_weights, sym_buffer, stats, recipe, activati
             _shared_weight(shared_l1_weights, 2 * intermediate, hidden, device),
             _shared_weight(shared_l2_weights, hidden, intermediate, device),
         )
-    return HCUValidatedCall(tokens, bound, clamp, routed_l1, routed_l2, shared_weights)
+    return HCUValidatedCall(tokens, bound, clamp, backend, routed_l1, routed_l2, shared_weights)
 
 
 def _shared_expert(y, tokens, sym_buffer, shared, clamp):
@@ -152,14 +161,21 @@ def _update_stats(sym_buffer, tokens, stats):
 
 def _launch(config, y, sym_buffer, stats):
     tokens = config.tokens
-    if tokens:
-        mega.preprocess(sym_buffer._mega, sym_buffer.x[:tokens],
-                        sym_buffer.topk_idx[:tokens], sym_buffer.topk_weights[:tokens],
-                        tokens)
-    mega.launch(y, config.routed_l1, config.routed_l2, sym_buffer._mega, config.clamp)
-    if config.shared is not None:
-        _shared_expert(y, tokens, sym_buffer, config.shared, config.clamp)
-    _update_stats(sym_buffer, tokens, stats)
+    if config.backend == 'deepgemm':
+        if tokens:
+            mega.preprocess(sym_buffer._mega, sym_buffer.x[:tokens],
+                            sym_buffer.topk_idx[:tokens], sym_buffer.topk_weights[:tokens],
+                            tokens)
+        mega.launch(y, config.routed_l1, config.routed_l2, sym_buffer._mega, config.clamp)
+        if config.shared is not None:
+            _shared_expert(y, tokens, sym_buffer, config.shared, config.clamp)
+        _update_stats(sym_buffer, tokens, stats)
+    else:
+        from ..impls.hcu.native import moe as native_moe
+        native_moe.decode(y, sym_buffer, config.routed_l1, config.routed_l2,
+                          config.clamp, stats)
+        if config.shared is not None:
+            _shared_expert(y, tokens, sym_buffer, config.shared, config.clamp)
 
 
 def hcu_fp4_fp4_gc_moe(y, l1_weights, l2_weights, sym_buffer,

@@ -3,17 +3,21 @@ set -eo pipefail
 
 stage=${1:-}
 if [[ "$stage" != test && "$stage" != bench ]]; then
-    echo 'Usage: bash scripts/run_hcu.sh {test|bench} [--shared] [--w4a4|--w4a8] [ARGS...]' >&2
+    echo 'Usage: bash scripts/run_hcu.sh {test|bench} [--shared] [--w4a4|--w4a8] [--backend deepgemm|native] [ARGS...]' >&2
     exit 2
 fi
 shift
 suffix=
 precision=_w4a8
+backend=${GC_MOE_HCU_BACKEND:-deepgemm}
 while true; do
     case "${1:-}" in
         --shared) suffix=_se ;;
         --w4a4) precision=_w4a4 ;;
         --w4a8) precision=_w4a8 ;;
+        --backend) backend=${2:?set --backend deepgemm or native}; shift 2; continue ;;
+        --native) backend=native ;;
+        --deepgemm) backend=deepgemm ;;
         *) break ;;
     esac
     shift
@@ -30,6 +34,7 @@ fi
 if [[ -d /opt/mpi/lib ]]; then
     export LD_LIBRARY_PATH="/opt/mpi/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
+export GC_MOE_HCU_BACKEND="$backend"
 export DEEPEP_DISABLE_NETWORK=1
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}

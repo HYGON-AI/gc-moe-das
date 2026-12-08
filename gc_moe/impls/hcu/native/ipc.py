@@ -1,0 +1,97 @@
+"""HIP IPC peer memory for the native HCU backend.
+
+The peer-visible buffers use uncached device memory (peer reads must not hit a
+stale local L2) and are exported/opened with HIP IPC handles.  Torch tensors
+are allocated through a pluggable allocator backed by the loader's
+``hcu_uncached_malloc``/``hcu_uncached_free``.
+"""
+
+import ctypes
+from dataclasses import dataclass
+
+import torch
+
+
+def _check(lib, status, name):
+    if status:
+        raise RuntimeError(f'native HCU IPC {name} failed with HIP status {status}')
+
+
+def _uncached(allocator, shape, dtype, device, pools):
+    pool = torch.cuda.MemPool(allocator.allocator())
+    with torch.cuda.use_mem_pool(pool):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+    pools.append(pool)
+    return tensor
+
+
+def _exchange(lib, tensor, ranks, rank, group, device):
+    handle = (ctypes.c_ubyte * 64)()
+    _check(lib, lib.hcu_ipc_export(ctypes.c_void_p(tensor.data_ptr()),
+                                   ctypes.byref(handle)), 'export')
+    handles = [None] * ranks
+    torch.distributed.all_gather_object(handles, bytes(handle), group=group)
+    pointers = []
+    opened = []
+    for peer in range(ranks):
+        if peer == rank:
+            pointers.append(tensor.data_ptr())
+        else:
+            pointer = ctypes.c_void_p()
+            _check(lib, lib.hcu_ipc_open(ctypes.byref(pointer), handles[peer]), 'open')
+            pointers.append(pointer.value)
+            opened.append(pointer.value)
+    table = torch.tensor(pointers, dtype=torch.int64, device=device)
+    return table, opened
+
+
+@dataclass
+class State:
+    lib: object
+    x_all: torch.Tensor
+    contrib: torch.Tensor
+    peer_x: torch.Tensor
+    peer_contrib: torch.Tensor
+    allocator: object
+    pools: list
+    opened: list
+
+
+def setup(sym_buffer):
+    lib = sym_buffer._native_lib
+    ranks = sym_buffer.layout.ranks
+    rank = sym_buffer.rank_idx
+    capacity = sym_buffer.num_max_tokens_per_rank
+    topk = sym_buffer.num_topk
+    hidden = sym_buffer.hidden
+    device = sym_buffer.device
+    allocator = torch.cuda.memory.CUDAPluggableAllocator(
+        lib._name, 'hcu_uncached_malloc', 'hcu_uncached_free')
+    pools = []
+    x_all = _uncached(allocator, (capacity, hidden), torch.bfloat16,
+                      device, pools)
+    contrib = _uncached(allocator, (ranks, capacity, topk, hidden),
+                        torch.float32, device, pools)
+    peer_x, opened_x = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
+    peer_contrib, opened_c = _exchange(
+        lib, contrib, ranks, rank, sym_buffer.group, device)
+    state = State(lib, x_all, contrib, peer_x, peer_contrib, allocator, pools,
+                  opened_x + opened_c)
+    sym_buffer._ipc_state = state
+    return state
+
+
+def destroy(state):
+    if state is None:
+        return
+    for pointer in state.opened:
+        try:
+            state.lib.hcu_ipc_close(ctypes.c_void_p(pointer))
+        except Exception:
+            pass
+    state.x_all = None
+    state.contrib = None
+    state.peer_x = None
+    state.peer_contrib = None
+    state.pools.clear()
+    state.opened.clear()

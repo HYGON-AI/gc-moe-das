@@ -12,8 +12,9 @@ An optional fused W8A8 PTPC shared expert can run on a side stream alongside
 routed computation.
 
 The CUDA and PPU backends ship in a single Python wheel and JIT-compile their
-kernels on first use. The HCU backend links the precompiled gfx938 DeepGEMM
-MegaMoE W4A8 kernels.
+kernels on first use. The HCU backend defaults to precompiled gfx938 DeepGEMM
+MegaMoE W4A8 kernels and also provides a HIP FP8 MMA + IPC reference decode
+path.
 
 Test procedures, benchmark configuration, and results are in the
 [accuracy and performance guide](docs/README.md).
@@ -117,13 +118,16 @@ python -m pip install -r requirements.txt
 
 For PPU, activate the Sail SDK 2.2.0 environment with Sail PyTorch.
 
-For Hygon HCU (gfx938/BW1100), activate DTK/ROCm and install a gfx938
-DeepGEMM wheel whose `deepgemm.mega` supports `mode="w4a8"`. Point
-`GC_MOE_HCU_DEEPGEMM` at that tree when it is not the default `deepgemm`:
+For Hygon HCU (gfx938/BW1100), activate DTK/ROCm. The default `deepgemm`
+backend needs a gfx938 DeepGEMM wheel whose `deepgemm.mega` supports
+`mode="w4a8"`; point `GC_MOE_HCU_DEEPGEMM` at that tree when it is not the
+default `deepgemm`. The `native` backend uses the HIP FP8 MMA kernels and HIP
+IPC peer buffers compiled from the repository and needs only DTK/hipcc.
 
 ```bash
 source /opt/dtk/env.sh
 export GC_MOE_HCU_DEEPGEMM=/path/to/deepgemm-gfx938
+export GC_MOE_HCU_BACKEND=deepgemm   # or native
 ```
 
 Build and install the wheel in the target environment.
@@ -221,16 +225,19 @@ kernel; the PPU implementation is unchanged.
 
 | Interface | Purpose |
 | --- | --- |
-| `HCUGCSymmBuffer` | Own BF16 activation staging, top-k routes and the DeepGEMM symmetric workspace. |
-| `hcu_fp4_fp4_gc_moe` | Run the HCU W4A8 engine with a `routed_precision="fp4_fp4"` workspace and write BF16 output into `y`. |
-| `hcu_fp8_fp4_gc_moe` | Run the HCU W4A8 engine with a `routed_precision="fp8_fp4"` workspace and write BF16 output into `y`. |
+| `HCUGCSymmBuffer` | Own BF16 activation staging, top-k routes and the selected backend workspace. |
+| `hcu_fp4_fp4_gc_moe` | Run the selected HCU decode engine with a `routed_precision="fp4_fp4"` workspace and write BF16 output into `y`. |
+| `hcu_fp8_fp4_gc_moe` | Run the selected HCU decode engine with a `routed_precision="fp8_fp4"` workspace and write BF16 output into `y`. |
 | `get_symm_buffer_for_gc_moe_hcu` | Allocate an HCU workspace for the selected routed precision and expert-parallel group. |
-| `transform_weights_for_gc_moe_hcu` | Requantize routed MXFP4 weights to signed INT4 per channel and pack the HIPC N32 layout; FP8 shared weights pass through. |
+| `transform_weights_for_gc_moe_hcu` | DeepGEMM packs routed MXFP4 weights as signed INT4/HIPC N32; the native backend requantizes them to per-channel FP8 E4M3. FP8 shared weights pass through. |
 
-HCU stages BF16 activations and top-k routes into the workspace; the kernel
-quantizes them to INT8 internally.  Both decode entry points run W4A8 on
-gfx938.  See the [HCU guide](docs/hcu/README.md) for requirements, supported
-geometries and test commands.
+HCU stages BF16 activations and top-k routes into the workspace.  The
+DeepGEMM backend quantizes them to INT8 and runs W4A8; the native backend
+quantizes them to FP8, runs `du_mma` FP8 MMA kernels and exchanges routed rows
+and contributions over HIP IPC peer buffers.  Set
+`GC_MOE_HCU_BACKEND=deepgemm` (default) or `GC_MOE_HCU_BACKEND=native`.  See
+the [HCU guide](docs/hcu/README.md) for requirements, supported geometries and
+test commands.
 
 ### Input contract
 
@@ -332,6 +339,9 @@ gc_moe.fp8_fp4_gc_moe(
 | `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
 | `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
 | `GC_MOE_HCU_DEEPGEMM` | Unset | Prepend a gfx938 DeepGEMM tree to `PYTHONPATH` in `scripts/run_hcu.sh`. |
+| `GC_MOE_HCU_BACKEND` | `deepgemm` | HCU decode backend: `deepgemm` or `native` (HIP JIT reference). |
+| `GC_MOE_HIPCC` | `hipcc` from `PATH` | Compiler used by the native HCU backend. |
+| `GC_MOE_HCU_ARCH` | `gfx938` | Target architecture for the native HCU HIP kernels. |
 | `GC_MOE_NUM_HCUS` | `8` | Number of HCU ranks launched by `scripts/run_hcu.sh`. |
 | `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 requests two SMs per rank when `2 * intermediate_hidden < hidden`, otherwise one per rank. The default request is capped at one eighth of the visible SMs and floored at the driver’s minimum partition size. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
 | `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import torch
 
 from .gc_moe import align
+from ..impls.hcu.backend import selected_backend
 
 LOCAL_RANKS, MAX_RANKS = 8, 64
 HEADER_BYTES = 256
@@ -162,9 +163,60 @@ def mxfp4_to_u4_pair(pair, *, chunk_experts: int = 1):
 
 
 def pack_hcu_weights_from_u4(l1_pair, l2_pair):
-    """Pack signed INT4 ``[E, N, K]`` codes and FP32 channel scales."""
-    from ..impls.hcu import mega
-    return mega.transform_weights(l1_pair, l2_pair)
+    """Pack signed INT4 ``[E, N, K]`` codes and FP32 channel scales.
+
+    DeepGEMM uses HIPC N32; the native FP8 path requantizes to per-channel
+    E4M3 weights for the FP8 MMA kernels.
+    """
+    if selected_backend() == 'deepgemm':
+        from ..impls.hcu import mega
+        return mega.transform_weights(l1_pair, l2_pair)
+    return pack_fp8_weights_from_u4(l1_pair, l2_pair)
+
+
+def pack_fp8_weights_from_u4(l1_pair, l2_pair):
+    """Requantize INT4 expert weights to E4M3 with one scale per output row."""
+    codes1, scales1 = l1_pair
+    codes2, scales2 = l2_pair
+    experts, rows, hidden = codes1.shape
+    intermediate = codes2.shape[-1]
+    if rows != 2 * intermediate or codes2.shape[-2] != hidden:
+        raise ValueError('invalid routed weight shapes for the FP8 native backend')
+    device = codes1.device
+    w1_codes = torch.empty((experts, rows, hidden), dtype=torch.uint8, device=device)
+    w1_scales = torch.empty((experts, rows), dtype=torch.float32, device=device)
+    w2_codes = torch.empty((experts, hidden, intermediate), dtype=torch.uint8, device=device)
+    w2_scales = torch.empty((experts, hidden), dtype=torch.float32, device=device)
+    for expert in range(experts):
+        gate_up = sign_extend_u4(codes1[expert]).float() * scales1[expert].unsqueeze(1)
+        scale1 = gate_up.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
+        code1 = (gate_up / scale1).clamp(-448.0, 448.0).to(
+            torch.float8_e4m3fn).view(torch.uint8)
+        w1_codes[expert].copy_(code1)
+        w1_scales[expert].copy_(scale1.squeeze(1))
+        down = sign_extend_u4(codes2[expert]).float() * scales2[expert].unsqueeze(1)
+        scale2 = down.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
+        code2 = (down / scale2).clamp(-448.0, 448.0).to(
+            torch.float8_e4m3fn).view(torch.uint8)
+        w2_codes[expert].copy_(code2)
+        w2_scales[expert].copy_(scale2.squeeze(1))
+    return ((w1_codes, w1_scales), (w2_codes, w2_scales))
+
+
+def pack_native_weights_from_u4(l1_pair, l2_pair):
+    """Pack signed INT4 codes into K-contiguous bytes for the HIP kernel.
+
+    Byte ``k // 2`` stores the even-K code in the high nibble and the odd-K
+    code in the low nibble.  The HIP GEMM sign-extends each nibble.
+    """
+    def _pack(pair):
+        codes, scale = pair
+        even = codes[..., 0::2] & 0x0F
+        odd = codes[..., 1::2] & 0x0F
+        packed = ((even << 4) | odd).to(torch.uint8).contiguous()
+        return packed, scale.contiguous()
+
+    return (_pack(l1_pair), _pack(l2_pair))
 
 
 def transform_weights_for_gc_moe_hcu(l1_weights, l2_weights, activation='swiglu',

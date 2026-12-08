@@ -1,0 +1,374 @@
+"""Native HCU MoE decode: dispatch, local expert HIP kernels, combine.
+
+Expert math (INT8 row quantization, W4A8 grouped GEMMs, SwiGLU quantization
+and the final weighted combine) runs in the HIP kernels compiled from
+``decode.cu``.  The native path prefers an RCCL subgroup for device
+collectives and falls back to the process group's host collectives when RCCL
+is unavailable.
+"""
+
+import ctypes
+import os
+
+import torch
+import torch.distributed as dist
+
+
+def _check(lib, status, name):
+    if status:
+        raise RuntimeError(f'native HCU {name} failed with HIP status {status}')
+
+
+def _stream(device):
+    return ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+
+
+def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
+                          offsets, rows_total, max_rows):
+    if rows_total == 0:
+        return None
+    lib = sym_buffer._native_lib
+    stream = _stream(sym_buffer.device)
+    device = sym_buffer.device
+    hidden = sym_buffer.hidden
+    intermediate = sym_buffer.intermediate_hidden
+    local_experts = sym_buffer.layout.local_experts
+
+    offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
+    gate_up = sym_buffer._native_gate_up[:rows_total]
+    _check(lib, lib.hcu_fp8_gemm(
+        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+        ctypes.c_void_p(l1_weights[0].data_ptr()),
+        ctypes.c_void_p(l1_weights[1].data_ptr()),
+        ctypes.c_void_p(offsets_device.data_ptr()),
+        ctypes.c_void_p(gate_up.data_ptr()),
+        rows_total, max_rows, local_experts, hidden, 2 * intermediate,
+        stream), 'l1 gemm')
+
+    act_q = sym_buffer._native_act_q[:rows_total]
+    act_scale = sym_buffer._native_act_scale[:rows_total]
+    _check(lib, lib.hcu_swiglu_fp8(
+        ctypes.c_void_p(gate_up.data_ptr()),
+        ctypes.c_void_p(act_q.data_ptr()),
+        ctypes.c_void_p(act_scale.data_ptr()),
+        rows_total, intermediate, float(activation_clamp), stream), 'swiglu')
+
+    down = sym_buffer._native_down[:rows_total]
+    _check(lib, lib.hcu_fp8_gemm(
+        ctypes.c_void_p(act_q.data_ptr()),
+        ctypes.c_void_p(act_scale.data_ptr()),
+        ctypes.c_void_p(l2_weights[0].data_ptr()),
+        ctypes.c_void_p(l2_weights[1].data_ptr()),
+        ctypes.c_void_p(offsets_device.data_ptr()),
+        ctypes.c_void_p(down.data_ptr()),
+        rows_total, max_rows, local_experts, intermediate, hidden,
+        stream), 'l2 gemm')
+    return down
+
+
+def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
+                 x_grouped, offsets, rows_total, max_rows):
+    if rows_total == 0:
+        return None
+    lib = sym_buffer._native_lib
+    stream = _stream(sym_buffer.device)
+    _check(lib, lib.hcu_quantize_rows_fp8(
+        ctypes.c_void_p(x_grouped.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+        rows_total, sym_buffer.hidden, stream), 'quantize x')
+    return _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights,
+                                 activation_clamp, offsets, rows_total, max_rows)
+
+
+def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
+    ranks = sym_buffer.layout.ranks
+    capacity = sym_buffer.num_max_tokens_per_rank
+    topk = sym_buffer.num_topk
+    hidden = sym_buffer.hidden
+    local_experts = sym_buffer.layout.local_experts
+    tokens = y.size(0)
+    device = sym_buffer.device
+    lib = sym_buffer._native_lib
+    stream = _stream(device)
+    comm = sym_buffer._comm
+
+    x_full = torch.zeros((capacity, hidden), dtype=torch.bfloat16, device=device)
+    if tokens:
+        x_full[:tokens].copy_(sym_buffer.x[:tokens])
+    ids = sym_buffer.topk_idx
+    weights = sym_buffer.topk_weights
+    count = torch.tensor([tokens], dtype=torch.int32, device=device)
+
+    x_g = [torch.empty_like(x_full) for _ in range(ranks)]
+    ids_g = [torch.empty_like(ids) for _ in range(ranks)]
+    count_g = [torch.empty_like(count) for _ in range(ranks)]
+    dist.all_gather(x_g, x_full, group=comm)
+    dist.all_gather(ids_g, ids, group=comm)
+    dist.all_gather(count_g, count, group=comm)
+    counts_tokens = torch.cat(count_g).cpu().tolist()
+
+    low = sym_buffer.rank_idx * local_experts
+    high = low + local_experts
+    src_parts, tok_parts, slot_parts, exp_parts = [], [], [], []
+    x_parts = []
+    for source, count_r in enumerate(counts_tokens):
+        if count_r == 0:
+            continue
+        ids_r = ids_g[source][:count_r]
+        valid = (ids_r >= low) & (ids_r < high)
+        coords = valid.nonzero(as_tuple=False)
+        if coords.numel() == 0:
+            continue
+        rows, slots = coords[:, 0], coords[:, 1]
+        src_parts.append(torch.full((rows.numel(),), source, dtype=torch.int64, device=device))
+        tok_parts.append(rows)
+        slot_parts.append(slots)
+        exp_parts.append(ids_r[rows, slots] - low)
+        x_parts.append(x_g[source][rows])
+
+    if src_parts:
+        src = torch.cat(src_parts)
+        tok = torch.cat(tok_parts)
+        slot = torch.cat(slot_parts)
+        exp = torch.cat(exp_parts)
+        order = torch.argsort(exp, stable=True)
+        src, tok, slot, exp = src[order], tok[order], slot[order], exp[order]
+        x_grouped = torch.cat(x_parts)[order]
+        counts_cpu = torch.bincount(exp.cpu(), minlength=local_experts)
+        counts = counts_cpu.to(device)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        offsets[1:] = counts_cpu.cumsum(0).to(torch.int32)
+        rows_total = src.numel()
+        max_rows = int(counts_cpu.max().item())
+    else:
+        src = tok = slot = None
+        counts = torch.zeros(local_experts, dtype=torch.int64, device=device)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        rows_total = 0
+        max_rows = 0
+
+    down = _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
+                        x_grouped if rows_total else None,
+                        offsets, rows_total, max_rows)
+
+    contrib = sym_buffer._native_contrib
+    contrib.zero_()
+    if rows_total:
+        flat = ((src * capacity + tok) * topk + slot)
+        contrib.view(-1, hidden).index_copy_(0, flat, down.float())
+    dist.all_reduce(contrib, group=comm)
+    if tokens:
+        _check(lib, lib.hcu_combine(
+            ctypes.c_void_p(contrib[sym_buffer.rank_idx, :tokens].data_ptr()),
+            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
+            ctypes.c_void_p(y.data_ptr()),
+            tokens, topk, hidden, stream), 'combine')
+
+    if stats is not None:
+        stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+
+
+def _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
+    ranks = sym_buffer.layout.ranks
+    capacity = sym_buffer.num_max_tokens_per_rank
+    topk = sym_buffer.num_topk
+    hidden = sym_buffer.hidden
+    local_experts = sym_buffer.layout.local_experts
+    tokens = y.size(0)
+    device = sym_buffer.device
+    lib = sym_buffer._native_lib
+    stream = _stream(device)
+
+    gathered = [None] * ranks
+    dist.all_gather_object(
+        gathered,
+        (tokens, sym_buffer.x[:tokens].cpu(), sym_buffer.topk_idx.cpu()),
+        group=sym_buffer.group)
+
+    low = sym_buffer.rank_idx * local_experts
+    high = low + local_experts
+    src_parts, tok_parts, slot_parts, exp_parts = [], [], [], []
+    x_parts = []
+    for source, (count, qx, ids) in enumerate(gathered):
+        ids = ids[:count]
+        valid = (ids >= low) & (ids < high)
+        coords = valid.nonzero(as_tuple=False)
+        if coords.numel() == 0:
+            continue
+        rows, slots = coords[:, 0], coords[:, 1]
+        src_parts.append(torch.full((rows.numel(),), source, dtype=torch.int64))
+        tok_parts.append(rows)
+        slot_parts.append(slots)
+        exp_parts.append(ids[rows, slots] - low)
+        x_parts.append(qx[rows])
+
+    if src_parts:
+        src = torch.cat(src_parts)
+        tok = torch.cat(tok_parts)
+        slot = torch.cat(slot_parts)
+        exp = torch.cat(exp_parts)
+        order = torch.argsort(exp, stable=True)
+        src, tok, slot, exp = src[order], tok[order], slot[order], exp[order]
+        x_grouped = torch.cat(x_parts)[order].to(device)
+        counts = torch.bincount(exp, minlength=local_experts)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        offsets[1:] = counts.cumsum(0).to(torch.int32)
+        rows_total = src.numel()
+        max_rows = int(counts.max().item())
+    else:
+        src = tok = slot = None
+        counts = torch.zeros(local_experts, dtype=torch.int64)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        rows_total = 0
+        max_rows = 0
+
+    down = _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
+                        x_grouped if rows_total else None,
+                        offsets, rows_total, max_rows)
+
+    contrib = sym_buffer._native_contrib
+    contrib.zero_()
+    if rows_total:
+        flat = ((src * capacity + tok) * topk + slot)
+        contrib.view(-1, hidden).index_copy_(0, flat, down.cpu().float())
+    dist.all_reduce(contrib, op=dist.ReduceOp.SUM, group=sym_buffer.group)
+    if tokens:
+        local = sym_buffer._native_local_contrib[:tokens]
+        local.copy_(contrib[sym_buffer.rank_idx, :tokens])
+        _check(lib, lib.hcu_combine(
+            ctypes.c_void_p(local.data_ptr()),
+            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
+            ctypes.c_void_p(y.data_ptr()),
+            tokens, topk, hidden, stream), 'combine')
+
+    if stats is not None:
+        stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+
+
+def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
+    state = sym_buffer._ipc_state
+    ranks = sym_buffer.layout.ranks
+    rank = sym_buffer.rank_idx
+    capacity = sym_buffer.num_max_tokens_per_rank
+    topk = sym_buffer.num_topk
+    hidden = sym_buffer.hidden
+    local_experts = sym_buffer.layout.local_experts
+    tokens = y.size(0)
+    device = sym_buffer.device
+    lib = sym_buffer._native_lib
+    stream = _stream(device)
+    comm = sym_buffer._comm
+
+    state.x_all.zero_()
+    if tokens:
+        state.x_all[:tokens].copy_(sym_buffer.x[:tokens])
+    state.contrib.zero_()
+
+    ids = sym_buffer.topk_idx
+    count = torch.tensor([tokens], dtype=torch.int32, device=device)
+    ids_g = [torch.empty_like(ids) for _ in range(ranks)]
+    count_g = [torch.empty_like(count) for _ in range(ranks)]
+    dist.all_gather(ids_g, ids, group=comm)
+    dist.all_gather(count_g, count, group=comm)
+    counts_tokens = torch.cat(count_g).cpu().tolist()
+
+    low = rank * local_experts
+    high = low + local_experts
+    src_parts, tok_parts, slot_parts, exp_parts = [], [], [], []
+    for source, count_r in enumerate(counts_tokens):
+        if count_r == 0:
+            continue
+        ids_r = ids_g[source][:count_r]
+        valid = (ids_r >= low) & (ids_r < high)
+        coords = valid.nonzero(as_tuple=False)
+        if coords.numel() == 0:
+            continue
+        rows, slots = coords[:, 0], coords[:, 1]
+        src_parts.append(torch.full((rows.numel(),), source, dtype=torch.int64, device=device))
+        tok_parts.append(rows)
+        slot_parts.append(slots)
+        exp_parts.append(ids_r[rows, slots] - low)
+
+    if src_parts:
+        src = torch.cat(src_parts)
+        tok = torch.cat(tok_parts)
+        slot = torch.cat(slot_parts)
+        exp = torch.cat(exp_parts)
+        order = torch.argsort(exp, stable=True)
+        src, tok, slot, exp = src[order], tok[order], slot[order], exp[order]
+        counts_cpu = torch.bincount(exp.cpu(), minlength=local_experts)
+        counts = counts_cpu.to(device)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        offsets[1:] = counts_cpu.cumsum(0).to(torch.int32)
+        rows_total = src.numel()
+        max_rows = int(counts_cpu.max().item())
+    else:
+        src = tok = slot = None
+        counts = torch.zeros(local_experts, dtype=torch.int64, device=device)
+        offsets = torch.zeros(local_experts + 1, dtype=torch.int32)
+        rows_total = 0
+        max_rows = 0
+
+    torch.cuda.synchronize()
+    dist.barrier(group=sym_buffer.group)
+
+    down = None
+    if rows_total:
+        src32 = src.to(torch.int32)
+        tok32 = tok.to(torch.int32)
+        slot32 = slot.to(torch.int32)
+        _check(lib, lib.hcu_gather_rows_fp8(
+            ctypes.c_void_p(state.peer_x.data_ptr()),
+            ctypes.c_void_p(src32.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+            rows_total, hidden, stream), 'gather rows')
+        down = _run_experts_from_fp8(
+            sym_buffer, l1_weights, l2_weights, activation_clamp,
+            offsets, rows_total, max_rows)
+        if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':
+            torch.cuda.synchronize()
+            print(f'[ipc rank {rank}] xfp8={sym_buffer._native_x[:rows_total].max().item()} '
+                  f'xscale={sym_buffer._native_x_scale[:rows_total].max().item():.3e} '
+                  f'gate={sym_buffer._native_gate_up[:rows_total].abs().max().item():.3e} '
+                  f'act={sym_buffer._native_act_q[:rows_total].max().item()} '
+                  f'down={down.abs().max().item():.3e}', flush=True)
+        _check(lib, lib.hcu_scatter_contrib(
+            ctypes.c_void_p(state.peer_contrib.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(src32.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slot32.data_ptr()),
+            rank, capacity, topk, hidden, rows_total, stream), 'scatter')
+
+    torch.cuda.synchronize()
+    dist.barrier(group=sym_buffer.group)
+
+    if tokens:
+        _check(lib, lib.hcu_combine_owners(
+            ctypes.c_void_p(state.contrib.data_ptr()),
+            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
+            ctypes.c_void_p(y.data_ptr()),
+            tokens, topk, hidden, ranks, capacity, stream), 'combine')
+    if stats is not None:
+        stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+    if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':
+        torch.cuda.synchronize()
+        print(f'[ipc rank {rank}] counts={counts_tokens} rows={rows_total} '
+              f'xmax={state.x_all.abs().max().item():.3e} '
+              f'contrib={state.contrib.abs().max().item():.3e} '
+              f'peer0={int(state.peer_contrib[0].item())} '
+              f'local={state.contrib.data_ptr()} '
+              f'out={y.abs().max().item():.3e}', flush=True)
+
+
+def decode(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
+    if sym_buffer._ipc_state is not None:
+        _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats)
+    elif sym_buffer._gpu_comm:
+        _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats)
+    else:
+        _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats)

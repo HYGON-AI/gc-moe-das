@@ -243,16 +243,23 @@ bash scripts/run_ppu_se.sh bench --w4a4 --model dsv4-flash --warmup 20 --iters 1
 bash scripts/run_ppu_se.sh bench --w4a8 --model dsv4.1-flash --warmup 20 --iters 100 --repeats 13
 ```
 
-The HCU (Hygon gfx938/BW1100) runner uses the DeepGEMM MegaMoE W4A8 engine.
-Install a gfx938 DeepGEMM wheel whose `deepgemm.mega` supports `mode="w4a8"`,
-then point `GC_MOE_HCU_DEEPGEMM` at it when it is not the default package.
-Both HCU entry points run W4A8; see the [HCU guide](hcu/README.md).
+The HCU (Hygon gfx938/BW1100) runner has two decode backends.  `deepgemm`
+(default) uses the precompiled gfx938 DeepGEMM MegaMoE W4A8 kernel; `native`
+runs the PPU-style dispatch -> local expert -> combine path with our HIP FP8
+MMA kernels and HIP IPC peer buffers, compiled at first use.  Install a gfx938
+DeepGEMM wheel whose `deepgemm.mega` supports `mode="w4a8"` for the default
+backend, then point `GC_MOE_HCU_DEEPGEMM` at it when it is not the default
+package.  The native backend needs only DTK/hipcc.  See the
+[HCU guide](hcu/README.md).
 
 ```bash
-bash scripts/run_hcu.sh test --experts 8 --capacity 64 --tokens 0 1 8 32 64
-bash scripts/run_hcu.sh test --model dsv4.1-flash --capacity 64
-bash scripts/run_hcu.sh test --shared --experts 8
-bash scripts/run_hcu.sh bench --experts 8
+bash scripts/run_hcu.sh test --deepgemm --experts 8 --capacity 64 --tokens 0 1 8 32 64
+bash scripts/run_hcu.sh test --native --experts 8 --capacity 64 --tokens 0 1 8 32 64
+bash scripts/run_hcu.sh test --deepgemm --model dsv4.1-flash --capacity 64
+bash scripts/run_hcu.sh test --native --model dsv4.1-flash --capacity 64
+bash scripts/run_hcu.sh test --native --shared --experts 8
+bash scripts/run_hcu.sh bench --deepgemm --experts 8
+bash scripts/run_hcu.sh bench --native --experts 8
 ```
 
 ### Online ECO load balancing
