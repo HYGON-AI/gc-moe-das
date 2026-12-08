@@ -60,31 +60,79 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
     const int start = offsets[e];
     const int end = offsets[e + 1];
     const int lane = threadIdx.x;
+    const int frag_row = lane & 0xf;
+    const int frag_col = (lane >> 4) << 3;
+    const int mtiles = (end - start + 15) / 16;
     __shared__ float tile[16 * 16];
-    for (int row0 = start; row0 < end; row0 += 16) {
-        DUFragment<accumulator, 16, 16, 32, float> acc{};
+
+    for (int m0 = 0; m0 < mtiles; m0 += 4) {
+        const int left = mtiles - m0;
+        const int nm = left < 4 ? left : 4;
+        DUFragment<accumulator, 16, 16, 32, float> acc[4]{};
+        uint2 cur_a[4];
+        uint2 next_a[4];
+        uint2 cur_b;
+        uint2 next_b;
+
+        auto load_chunk = [&](int k, uint2* a_frag, uint2& b_frag) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < nm) {
+                    const int row0 = start + (m0 + m) * 16;
+                    int row = row0 + frag_row;
+                    if (row >= end) row = end - 1;
+                    a_frag[m] = *reinterpret_cast<const uint2*>(
+                        x + (int64_t)row * K + k + frag_col);
+                }
+            }
+            b_frag = *reinterpret_cast<const uint2*>(
+                w + ((int64_t)e * N + nt * 16 + frag_row) * K + k + frag_col);
+        };
+
+        load_chunk(0, cur_a, cur_b);
         for (int k = 0; k < K; k += 32) {
-            DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
-            DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
-            du_load_matrix_sync(a, x + (int64_t)row0 * K + k, K);
-            du_load_matrix_sync(b, w + ((int64_t)e * N + nt * 16) * K + k, K);
-            const auto c = acc;
-            du_mma_sync(acc, a, b, c);
-        }
-        du_store_matrix_sync(tile, acc, 16, mem_row_major);
-        __syncthreads();
-        for (int idx = lane; idx < 256; idx += blockDim.x) {
-            const int r = idx / 16;
-            const int c = idx % 16;
-            const int row = row0 + r;
-            const int col = nt * 16 + c;
-            if (row < end) {
-                const float value = tile[idx] * x_scale[row] *
-                                    w_scale[(int64_t)e * N + col];
-                out[(int64_t)row * N + col] = __float2bfloat16(value);
+            const bool more = k + 32 < K;
+            if (more) load_chunk(k + 32, next_a, next_b);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < nm) {
+                    DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
+                    DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
+                    *reinterpret_cast<uint2*>(a.x) = cur_a[m];
+                    *reinterpret_cast<uint2*>(b.x) = cur_b;
+                    const auto c = acc[m];
+                    du_mma_sync(acc[m], a, b, c);
+                }
+            }
+            if (more) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < nm) cur_a[m] = next_a[m];
+                }
+                cur_b = next_b;
             }
         }
-        __syncthreads();
+
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m < nm) {
+                du_store_matrix_sync(tile, acc[m], 16, mem_row_major);
+                __syncthreads();
+                const int row0 = start + (m0 + m) * 16;
+                for (int idx = lane; idx < 256; idx += blockDim.x) {
+                    const int r = idx / 16;
+                    const int c = idx % 16;
+                    const int row = row0 + r;
+                    const int col = nt * 16 + c;
+                    if (row < end) {
+                        const float value = tile[idx] * x_scale[row] *
+                                            w_scale[(int64_t)e * N + col];
+                        out[(int64_t)row * N + col] = __float2bfloat16(value);
+                    }
+                }
+                __syncthreads();
+            }
+        }
     }
 }
 

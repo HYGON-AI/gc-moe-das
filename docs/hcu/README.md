@@ -52,6 +52,9 @@ Mirrors the PPU structure with our own kernels:
 
 - `decode.cu`: per-token FP8 row quantization, grouped FP8 MMA GEMM using the
   DTK `du_mma` 16x16x32 builtins, SwiGLU + FP8 quantization, weighted combine.
+  The GEMM loads 8-byte A/B fragments with vectorized `uint2` global reads,
+  prefetches the next K chunk while the current MMA runs, and groups four M
+  tiles per B weight load.
 - `ipc.py`: HIP IPC uncached symmetric buffers.  Each rank publishes its
   activation rows into its own buffer; peers pull routed rows through HIP IPC
   pointers.  Expert contributions are scattered into each source rank's peer
@@ -173,10 +176,10 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 1.43 / 3.16 / 11.77 / 23.27 ms at 1 / 8 / 32 / 64 tokens |
-| Native FP8+IPC | 384-expert latency | ~43 ms at 1-64 tokens |
+| Native FP8+IPC | 8-expert latency | 0.44 / 0.55 / 1.31 / 2.37 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 384-expert latency | 2.29 / 4.22 / 4.89 / 5.50 ms at 1 / 8 / 32 / 64 tokens |
 
-The native backend is a first correct PPU-style kernel; the current FP8 GEMM
-uses 16x16 output tiles and is not latency-optimized.  The DeepGEMM backend
-remains the default for production latency.  The benchmark excludes the
+The native FP8 GEMM now uses vectorized fragment loads, double-buffered K
+prefetch and four-M-tile weight reuse.  The DeepGEMM backend remains faster
+for production latency.  The benchmark excludes the
 optional expert-statistics gather (it passes `stats=None`).
