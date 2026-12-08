@@ -25,6 +25,18 @@ __device__ __forceinline__ void hcu_workgroup_barrier() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
+// Weights are streamed once per expert and are not reused from L2, so ask the
+// memory system for non-temporal 8-byte loads.
+__device__ __forceinline__ uint2 hcu_load_stream(
+        const unsigned long long* p) {
+    union {
+        unsigned long long u;
+        uint2 v;
+    } value;
+    value.u = __builtin_nontemporal_load(p);
+    return value.v;
+}
+
 __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
                                              uint8_t* out, float* scale,
                                              int rows, int hidden) {
@@ -97,8 +109,9 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
             for (int n = 0; n < 2; ++n) {
                 const int64_t base =
                     (((int64_t)e * ntiles + nt * 2 + n) * ktiles + kt) * 512;
-                b_frag[n] = *reinterpret_cast<const uint2*>(
-                    w + base + frag_row * 32 + frag_col);
+                b_frag[n] = hcu_load_stream(
+                    reinterpret_cast<const unsigned long long*>(
+                        w + base + frag_row * 32 + frag_col));
             }
         };
 

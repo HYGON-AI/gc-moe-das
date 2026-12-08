@@ -55,7 +55,8 @@ Mirrors the PPU structure with our own kernels:
   Routed weights are packed into contiguous 16x32 K-major tiles, so a block
   streams 512-byte B tiles instead of 32-byte segments strided by `K`.  The
   GEMM loads 8-byte A/B fragments with vectorized `uint2` reads, double-buffers
-  the next K chunk and groups M tiles per B load.  Large EP groups use a 1Mx2N
+  the next K chunk and groups M tiles per B load.  B tiles use non-temporal
+  streaming loads because they are consumed once per expert.  Large EP groups use a 1Mx2N
   variant with a smaller register footprint; small EP groups use 4Mx2N.
   Workgroup barriers use `s_waitcnt lgkmcnt(0); s_barrier` rather than
   `__syncthreads`, which also orders global memory on HCU.
