@@ -1,6 +1,6 @@
 # GC (Green Context) MoE
 
-GC MoE accelerates mixture-of-experts inference with low-precision decode and real-time load balance for NVIDIA GPUs and Sail PPUs.
+GC MoE accelerates mixture-of-experts inference with low-precision decode and real-time load balance for NVIDIA GPUs, Hygon HCUs and Sail PPUs.
 
 The CuTe DSL backend uses Green Contexts and CUDA Graphs to overlap token
 dispatch with Tensor Core computation. It supports FP8/FP4 decode on Hopper
@@ -11,8 +11,9 @@ On Sail ZW-M890P, the backend uses Tensor Cells for W4A4 and W4A8 routed decode.
 An optional fused W8A8 PTPC shared expert can run on a side stream alongside
 routed computation.
 
-Both backends ship in a single Python wheel and JIT-compile their kernels on
-first use.
+The CUDA and PPU backends ship in a single Python wheel and JIT-compile their
+kernels on first use. The HCU backend links the precompiled gfx938 DeepGEMM
+MegaMoE W4A8 kernels.
 
 Test procedures, benchmark configuration, and results are in the
 [accuracy and performance guide](docs/README.md).
@@ -106,7 +107,7 @@ The CUDA package versions are pinned in [requirements.txt](requirements.txt).
 
 ### Installation
 
-The same wheel contains both backends. Run the installation commands from the
+The same wheel contains all backends. Run the installation commands from the
 repository root. For CUDA, install the pinned dependencies from
 `requirements.txt`.
 
@@ -115,6 +116,15 @@ python -m pip install -r requirements.txt
 ```
 
 For PPU, activate the Sail SDK 2.2.0 environment with Sail PyTorch.
+
+For Hygon HCU (gfx938/BW1100), activate DTK/ROCm and install a gfx938
+DeepGEMM wheel whose `deepgemm.mega` supports `mode="w4a8"`. Point
+`GC_MOE_HCU_DEEPGEMM` at that tree when it is not the default `deepgemm`:
+
+```bash
+source /opt/dtk/env.sh
+export GC_MOE_HCU_DEEPGEMM=/path/to/deepgemm-gfx938
+```
 
 Build and install the wheel in the target environment.
 
@@ -204,6 +214,23 @@ For a W8A8 PTPC shared expert, allocate the workspace with
 per-channel scales to the packer with `routed_precision` omitted. Supply the
 packed pairs as `shared_l1_weights` and `shared_l2_weights` to either decode API.
 See the [W4A8 PPU API example](docs/ppu/zw-m890p_w4a8_gc_moe.md).
+
+The Hygon gfx938 (BW1100) interfaces are available from `gc_moe.hcu_gc` and
+re-exported by `gc_moe`.  The HCU path uses the gfx938 DeepGEMM MegaMoE W4A8
+kernel; the PPU implementation is unchanged.
+
+| Interface | Purpose |
+| --- | --- |
+| `HCUGCSymmBuffer` | Own BF16 activation staging, top-k routes and the DeepGEMM symmetric workspace. |
+| `hcu_fp4_fp4_gc_moe` | Run the HCU W4A8 engine with a `routed_precision="fp4_fp4"` workspace and write BF16 output into `y`. |
+| `hcu_fp8_fp4_gc_moe` | Run the HCU W4A8 engine with a `routed_precision="fp8_fp4"` workspace and write BF16 output into `y`. |
+| `get_symm_buffer_for_gc_moe_hcu` | Allocate an HCU workspace for the selected routed precision and expert-parallel group. |
+| `transform_weights_for_gc_moe_hcu` | Requantize routed MXFP4 weights to signed INT4 per channel and pack the HIPC N32 layout; FP8 shared weights pass through. |
+
+HCU stages BF16 activations and top-k routes into the workspace; the kernel
+quantizes them to INT8 internally.  Both decode entry points run W4A8 on
+gfx938.  See the [HCU guide](docs/hcu/README.md) for requirements, supported
+geometries and test commands.
 
 ### Input contract
 
@@ -304,6 +331,8 @@ gc_moe.fp8_fp4_gc_moe(
 | `GC_MOE_USE_LOCAL_VERSION` | `1` | Include a local revision in the wheel version; use `0` for the public version. |
 | `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
 | `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
+| `GC_MOE_HCU_DEEPGEMM` | Unset | Prepend a gfx938 DeepGEMM tree to `PYTHONPATH` in `scripts/run_hcu.sh`. |
+| `GC_MOE_NUM_HCUS` | `8` | Number of HCU ranks launched by `scripts/run_hcu.sh`. |
 | `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 requests two SMs per rank when `2 * intermediate_hidden < hidden`, otherwise one per rank. The default request is capped at one eighth of the visible SMs and floored at the driver’s minimum partition size. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
 | `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |
 | `GC_MOE_BALANCED_WORKQUEUES` | `1` | Request balanced Green workqueues when supported by the driver. |

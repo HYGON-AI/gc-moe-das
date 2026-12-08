@@ -151,7 +151,7 @@ DSV4-Flash and DSV4.1-Flash on ZW-M890P PPUs. The linked reports cover EP8 and E
 Set up the target environment using the [installation guide](../README.md#installation).
 
 The `tests/` and `benchmarks/` directories group suites by backend under
-`sm90/`, `sm100/`, `sm120/`, and `ppu/`. The Blackwell FP8/FP4, NVFP4,
+`sm90/`, `sm100/`, `sm120/`, `ppu/`, and `hcu/`. The Blackwell FP8/FP4, NVFP4,
 and Kimi K3 suites are under `sm100/`.
 
 [requirements.txt](../requirements.txt) pins the standard CUDA build, runtime,
@@ -241,6 +241,18 @@ bash scripts/run_ppu.sh readiness --w4a4 --model dsv4-flash --mode graph --steps
 bash scripts/run_ppu_se.sh readiness --w4a4 --model dsv4.1-flash --mode graph --steps 4
 bash scripts/run_ppu_se.sh bench --w4a4 --model dsv4-flash --warmup 20 --iters 100 --repeats 13
 bash scripts/run_ppu_se.sh bench --w4a8 --model dsv4.1-flash --warmup 20 --iters 100 --repeats 13
+```
+
+The HCU (Hygon gfx938/BW1100) runner uses the DeepGEMM MegaMoE W4A8 engine.
+Install a gfx938 DeepGEMM wheel whose `deepgemm.mega` supports `mode="w4a8"`,
+then point `GC_MOE_HCU_DEEPGEMM` at it when it is not the default package.
+Both HCU entry points run W4A8; see the [HCU guide](hcu/README.md).
+
+```bash
+bash scripts/run_hcu.sh test --experts 8 --capacity 64 --tokens 0 1 8 32 64
+bash scripts/run_hcu.sh test --model dsv4.1-flash --capacity 64
+bash scripts/run_hcu.sh test --shared --experts 8
+bash scripts/run_hcu.sh bench --experts 8
 ```
 
 ### Online ECO load balancing

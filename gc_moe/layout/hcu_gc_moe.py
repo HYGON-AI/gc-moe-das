@@ -1,0 +1,214 @@
+"""HCU gfx938 MegaMoE weight packing and workspace layout helpers.
+
+The PPU path consumes Tensor-Cell packets.  On HCU the routed weights keep
+their MXFP4 (E2M1 codes + UE8M0 block scales) representation at the API
+boundary, but the gfx938 kernel consumes signed INT4 with one FP32 scale per
+output channel in the DeepGEMM HIPC N32 layout.  This module performs that
+one-time conversion and exposes the reference-side helpers used by tests.
+"""
+
+from dataclasses import dataclass
+
+import torch
+
+from .gc_moe import align
+
+LOCAL_RANKS, MAX_RANKS = 8, 64
+HEADER_BYTES = 256
+# DeepGEMM W4A8 MegaMoE has dedicated kernel instances for these geometries.
+W4A8_GEOMETRIES = ((5120, 2304), (6144, 2048))
+_MXFP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def check_weight_dimensions(hidden: int, intermediate: int) -> None:
+    if not (1024 <= hidden <= 8192 and hidden % 512 == 0
+            and intermediate >= 128 and intermediate % 128 == 0):
+        raise ValueError(
+            'expected hidden in [1024, 8192] aligned to 512 and a positive '
+            'intermediate aligned to 128')
+    if (hidden, intermediate) not in W4A8_GEOMETRIES:
+        supported = ', '.join(f'{h}/{i}' for h, i in W4A8_GEOMETRIES)
+        raise ValueError(
+            f'HCU W4A8 MegaMoE supports hidden/intermediate {supported}; '
+            f'got {hidden}/{intermediate}')
+
+
+def check_tensor(tensor, shape, dtype, device):
+    if (not isinstance(tensor, torch.Tensor) or tensor.shape != shape
+            or tensor.dtype != dtype or tensor.device != device
+            or not tensor.is_contiguous()):
+        raise ValueError(f'expected contiguous {dtype} {shape} on {device}')
+    return tensor
+
+
+@dataclass(frozen=True)
+class HCUBufferView:
+    name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    offset: int
+    nbytes: int
+
+
+@dataclass(frozen=True)
+class HCUBufferLayout:
+    """Python-visible layout mirrored from the PPU workspace contract."""
+
+    ranks: int
+    experts: int
+    capacity: int
+    topk: int
+    hidden: int
+    intermediate: int
+
+    @property
+    def local_experts(self) -> int:
+        return self.experts // self.ranks
+
+    @property
+    def max_routes(self) -> int:
+        return self.capacity * self.ranks * self.topk
+
+    @property
+    def header_bytes(self) -> int:
+        return align((6 * max(LOCAL_RANKS, self.ranks) + 6) * 4, HEADER_BYTES)
+
+
+def _mxfp4_table(device) -> torch.Tensor:
+    return torch.tensor(_MXFP4_VALUES, dtype=torch.float32, device=device)
+
+
+def sign_extend_u4(codes: torch.Tensor) -> torch.Tensor:
+    """Map 0..15 storage codes to signed INT4 values in -8..7."""
+    signed = codes.to(torch.int8)
+    return torch.where(signed >= 8, signed - 16, signed)
+
+
+def dequantize_mxfp4(weight: torch.Tensor, scale: torch.Tensor, *,
+                     chunk_experts: int = 1) -> torch.Tensor:
+    """Dequantize packed MXFP4 weights to ``[E, N, K]`` FP32.
+
+    ``weight`` is ``[E, N, K/2]`` uint8 with the even K element in the low
+    nibble and the odd K element in the high nibble.  ``scale`` is
+    ``[E, N, K/32]`` UE8M0 bytes.
+    """
+    if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
+        raise ValueError('expected uint8 packed MXFP4 weights and UE8M0 scales')
+    experts, n, k_half = weight.shape
+    k = 2 * k_half
+    if scale.shape != (experts, n, k // 32):
+        raise ValueError('MXFP4 scale shape must be [E, N, K/32]')
+    out = torch.empty((experts, n, k), dtype=torch.float32, device=weight.device)
+    table = _mxfp4_table(weight.device)
+    for start in range(0, experts, chunk_experts):
+        end = min(start + chunk_experts, experts)
+        w = weight[start:end]
+        sf = scale[start:end]
+        codes = torch.empty((end - start, n, k), dtype=torch.uint8, device=w.device)
+        codes[..., 0::2] = w & 0x0F
+        codes[..., 1::2] = w >> 4
+        magnitudes = table[(codes & 0x07).long()]
+        values = torch.where((codes & 0x08) != 0, -magnitudes, magnitudes)
+        exponents = torch.exp2(sf.to(torch.float32) - 127.0)
+        values *= exponents.repeat_interleave(32, dim=-1)
+        out[start:end].copy_(values)
+    return out
+
+
+def quantize_u4_channelwise(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric signed INT4 per output channel.
+
+    Returns storage codes ``[E, N, K]`` uint8 in 0..15 (two's complement) and
+    FP32 scales ``[E, N]``.  The HCU kernel sign-extends the nibbles, so
+    ``sign_extend_u4(codes) * scale`` is the dequantized value.
+    """
+    amax = values.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+    scale = amax / 7.0
+    quantized = torch.round(values / scale).clamp(-8, 7).to(torch.int8)
+    codes = quantized.to(torch.uint8) & 0x0F
+    return codes, scale.squeeze(-1).to(torch.float32)
+
+
+def _mxfp4_pair_to_u4(pair, *, chunk_experts: int = 1):
+    weight, scale = pair
+    if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
+        raise ValueError('expected (uint8 MXFP4 weight, uint8 UE8M0 scale)')
+    experts, n, k_half = weight.shape
+    k = 2 * k_half
+    if scale.shape != (experts, n, k // 32):
+        raise ValueError('MXFP4 scale shape must be [E, N, K/32]')
+    codes_out = torch.empty((experts, n, k), dtype=torch.uint8, device=weight.device)
+    scales_out = torch.empty((experts, n), dtype=torch.float32, device=weight.device)
+    table = _mxfp4_table(weight.device)
+    for start in range(0, experts, chunk_experts):
+        end = min(start + chunk_experts, experts)
+        w = weight[start:end]
+        sf = scale[start:end]
+        codes = torch.empty((end - start, n, k), dtype=torch.uint8, device=w.device)
+        codes[..., 0::2] = w & 0x0F
+        codes[..., 1::2] = w >> 4
+        magnitudes = table[(codes & 0x07).long()]
+        values = torch.where((codes & 0x08) != 0, -magnitudes, magnitudes)
+        values *= torch.exp2(sf.to(torch.float32) - 127.0).repeat_interleave(32, dim=-1)
+        q, s = quantize_u4_channelwise(values)
+        codes_out[start:end].copy_(q)
+        scales_out[start:end].copy_(s)
+    return codes_out, scales_out
+
+
+def mxfp4_to_u4_pair(pair, *, chunk_experts: int = 1):
+    """Public helper used by tests to reproduce the routed weight quantization."""
+    return _mxfp4_pair_to_u4(pair, chunk_experts=chunk_experts)
+
+
+def pack_hcu_weights_from_u4(l1_pair, l2_pair):
+    """Pack signed INT4 ``[E, N, K]`` codes and FP32 channel scales."""
+    from ..impls.hcu import mega
+    return mega.transform_weights(l1_pair, l2_pair)
+
+
+def transform_weights_for_gc_moe_hcu(l1_weights, l2_weights, activation='swiglu',
+                                     *, routed_precision=None, routed_fp8=None):
+    """Pack routed MXFP4 weights into the HCU W4A8 HIPC layout.
+
+    The routed contract intentionally matches
+    :func:`gc_moe.layout.ppu_gc_moe.transform_weights_for_gc_moe_ppu`: each
+    input is ``(packed_mxfp4_uint8[E, N, K/2], ue8m0_uint8[E, N, K/32])``.
+    FP8 shared-expert weights are returned unchanged; the HCU shared expert
+    dequantizes them once on the host side.
+    """
+    if activation != 'swiglu':
+        raise ValueError('only SwiGLU is supported')
+    if routed_precision is None:
+        routed_precision = 'fp8_fp4' if routed_fp8 else None
+    if routed_precision not in (None, 'fp4_fp4', 'fp8_fp4'):
+        raise ValueError('routed_precision must be fp4_fp4 or fp8_fp4')
+    if routed_fp8 is not None and routed_precision is not None:
+        if (routed_precision == 'fp8_fp4') != routed_fp8:
+            raise ValueError('conflicting routed precision settings')
+    for pair in (l1_weights, l2_weights):
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or any(not isinstance(tensor, torch.Tensor) for tensor in pair)):
+            raise ValueError('expected weight and scale tensor pairs')
+
+    w1, w2 = l1_weights[0], l2_weights[0]
+    if w1.dtype == torch.uint8 and l1_weights[1].dtype == torch.uint8:
+        if w2.dtype != torch.uint8 or l2_weights[1].dtype != torch.uint8:
+            raise ValueError('mixed routed weight layouts are not supported')
+        hidden = w2.shape[-2]
+        intermediate = w2.shape[-1] * 2
+        if (w1.ndim != 3 or w1.shape[-2] != 2 * intermediate
+                or w1.shape[-1] * 2 != hidden
+                or w1.shape[0] != w2.shape[0] or w2.shape[0] == 0):
+            raise ValueError('invalid routed MXFP4 weight shapes')
+        check_weight_dimensions(hidden, intermediate)
+        q1, s1 = _mxfp4_pair_to_u4(l1_weights)
+        q2, s2 = _mxfp4_pair_to_u4(l2_weights)
+        return pack_hcu_weights_from_u4((q1, s1), (q2, s2))
+
+    if w1.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            'HCU routed weights must be packed MXFP4 uint8 pairs; FP8 pairs '
+            'are treated as shared-expert weights')
+    # Shared-expert weights stay in their original (E4M3, FP32 scale) form.
+    return (l1_weights, l2_weights)

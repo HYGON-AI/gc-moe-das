@@ -6,8 +6,8 @@
 
 ## Build
 
-- Use [requirements.txt](requirements.txt) for CUDA dependency versions. Use the Sail SDK environment for PPU work.
-- Run `bash build.sh` from the repository root to build the Python wheel. The wheel contains both backends. Device kernels are JIT-compiled on first use.
+- Use [requirements.txt](requirements.txt) for CUDA dependency versions. Use the Sail SDK environment for PPU work. Use DTK/ROCm plus a gfx938 DeepGEMM W4A8 wheel for HCU work.
+- Run `bash build.sh` from the repository root to build the Python wheel. The wheel contains all backends. CUDA and PPU device kernels are JIT-compiled on first use; HCU links the precompiled gfx938 DeepGEMM MegaMoE kernels.
 
 ## Code organization
 
@@ -23,4 +23,5 @@
   ```
 
 - For Sail, use `scripts/run_ppu.sh` for routed decode or `scripts/run_ppu_se.sh` for fused shared experts.
+- For HCU (gfx938), use `scripts/run_hcu.sh` after installing a DeepGEMM wheel with `deepgemm.mega` W4A8 support.
 - See the [accuracy and performance guide](docs/README.md#tests-and-benchmarks) for backend-specific commands and benchmark settings.
