@@ -1,9 +1,9 @@
 """HIP IPC peer memory for the native HCU backend.
 
-The peer-visible buffers use uncached device memory (peer reads must not hit a
-stale local L2) and are exported/opened with HIP IPC handles.  Torch tensors
-are allocated through a pluggable allocator backed by the loader's
-``hcu_uncached_malloc``/``hcu_uncached_free``.
+Peer-visible buffers use uncached device memory and HIP IPC handles.  A
+two-slot uncached flag array per rank carries the publish and done epochs;
+device-side kernels wait on system-scope atomics so the decode path needs no
+host barrier.
 """
 
 import ctypes
@@ -50,11 +50,14 @@ class State:
     lib: object
     x_all: torch.Tensor
     contrib: torch.Tensor
+    flags: torch.Tensor
     peer_x: torch.Tensor
     peer_contrib: torch.Tensor
+    peer_flags: torch.Tensor
     allocator: object
     pools: list
     opened: list
+    epoch: int = 0
 
 
 def setup(sym_buffer):
@@ -72,11 +75,15 @@ def setup(sym_buffer):
                       device, pools)
     contrib = _uncached(allocator, (ranks, capacity, topk, hidden),
                         torch.float32, device, pools)
-    peer_x, opened_x = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
-    peer_contrib, opened_c = _exchange(
-        lib, contrib, ranks, rank, sym_buffer.group, device)
-    state = State(lib, x_all, contrib, peer_x, peer_contrib, allocator, pools,
-                  opened_x + opened_c)
+    flags = _uncached(allocator, (2,), torch.int32, device, pools)
+    flags.zero_()
+    peer_x, opened = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
+    peer_contrib, o = _exchange(lib, contrib, ranks, rank, sym_buffer.group, device)
+    opened += o
+    peer_flags, o = _exchange(lib, flags, ranks, rank, sym_buffer.group, device)
+    opened += o
+    state = State(lib, x_all, contrib, flags, peer_x, peer_contrib, peer_flags,
+                  allocator, pools, opened)
     sym_buffer._ipc_state = state
     return state
 
@@ -91,7 +98,9 @@ def destroy(state):
             pass
     state.x_all = None
     state.contrib = None
+    state.flags = None
     state.peer_x = None
     state.peer_contrib = None
+    state.peer_flags = None
     state.pools.clear()
     state.opened.clear()

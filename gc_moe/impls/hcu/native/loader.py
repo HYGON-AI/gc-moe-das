@@ -100,6 +100,14 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_ipc_open.restype = ctypes.c_int
     library.hcu_ipc_close.argtypes = [ctypes.c_void_p]
     library.hcu_ipc_close.restype = ctypes.c_int
+    library.hcu_publish_wait.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p]
+    library.hcu_publish_wait.restype = ctypes.c_int
+    library.hcu_wait_done.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p]
+    library.hcu_wait_done.restype = ctypes.c_int
     library.hcu_gather_rows_fp8.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,

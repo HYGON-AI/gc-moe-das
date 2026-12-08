@@ -58,9 +58,11 @@ Mirrors the PPU structure with our own kernels:
   buffer and combined locally.
 - `moe.py`: route construction, local expert launch, scatter and combine.
   Top-k ids are exchanged through the RCCL subgroup used for metadata; the
-  activation rows and contributions move over HIP IPC.  The current
-  implementation uses two host barriers per call; a device-flag pipeline is a
-  later optimization.
+  activation rows and contributions move over HIP IPC.  Synchronization uses
+  a per-rank uncached epoch flag array: `publish_wait` sets the local ready
+  epoch with system-scope release and spins on peer ready epochs, and
+  `wait_done` does the same for scattered contributions.  There is no host
+  barrier or `torch.cuda.synchronize` on the decode path.
 
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
@@ -151,9 +153,10 @@ hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
 ```
 
 All ranks must call decode in the same order.  The native backend uses HIP IPC
-buffers and a host barrier per publish/scatter phase, so it does not support
-graph capture.  The shared-expert path dequantizes E4M3 weights once per
-weight pointer and runs BF16 GEMMs on the same stream.
+buffers and device epoch flags for publish and contribution readiness; the
+current route bookkeeping still uses RCCL metadata and a host-side tile bound,
+so graph capture is not supported.  The shared-expert path dequantizes E4M3
+weights once per weight pointer and runs BF16 GEMMs on the same stream.
 
 ## Validated results
 
@@ -167,8 +170,8 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 4.35 / 6.0 / 13.1 / 23.3 ms at 1 / 8 / 32 / 64 tokens |
-| Native FP8+IPC | 384-expert latency | ~43.4 ms at 1-64 tokens |
+| Native FP8+IPC | 8-expert latency | 3.05 / 5.60 / 12.23 / 22.76 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 384-expert latency | ~43 ms at 1-64 tokens |
 
 The native backend is a first correct PPU-style kernel; the current FP8 GEMM
 uses 16x16 output tiles and is not latency-optimized.  The DeepGEMM backend

@@ -311,8 +311,11 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         rows_total = 0
         max_rows = 0
 
-    torch.cuda.synchronize()
-    dist.barrier(group=sym_buffer.group)
+    state.epoch += 1
+    _check(lib, lib.hcu_publish_wait(
+        ctypes.c_void_p(state.flags.data_ptr()),
+        ctypes.c_void_p(state.peer_flags.data_ptr()),
+        rank, ranks, state.epoch, stream), 'publish wait')
 
     down = None
     if rows_total:
@@ -344,8 +347,10 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(slot32.data_ptr()),
             rank, capacity, topk, hidden, rows_total, stream), 'scatter')
 
-    torch.cuda.synchronize()
-    dist.barrier(group=sym_buffer.group)
+    _check(lib, lib.hcu_wait_done(
+        ctypes.c_void_p(state.flags.data_ptr()),
+        ctypes.c_void_p(state.peer_flags.data_ptr()),
+        rank, ranks, state.epoch, stream), 'wait done')
 
     if tokens:
         _check(lib, lib.hcu_combine_owners(

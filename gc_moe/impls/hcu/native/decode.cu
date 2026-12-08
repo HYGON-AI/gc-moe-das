@@ -398,6 +398,54 @@ extern "C" int hcu_ipc_close(void* pointer) {
     return (int)hipIpcCloseMemHandle(pointer);
 }
 
+__device__ __forceinline__ int hcu_load_system(const int* pointer) {
+    return __scoped_atomic_load_n(const_cast<int*>(pointer), __ATOMIC_ACQUIRE,
+                                  __MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void hcu_store_system(int* pointer, int value) {
+    __scoped_atomic_store_n(pointer, value, __ATOMIC_RELEASE,
+                            __MEMORY_SCOPE_SYSTEM);
+}
+
+__global__ void hcu_publish_wait_kernel(int* my_flags, int** peer_flags,
+                                        int rank, int ranks, int epoch) {
+    if (threadIdx.x != 0) return;
+    __threadfence_system();
+    hcu_store_system(my_flags + 0, epoch);
+    for (int peer = 0; peer < ranks; ++peer) {
+        if (peer == rank) continue;
+        while (hcu_load_system(peer_flags[peer] + 0) < epoch) {
+        }
+    }
+}
+
+__global__ void hcu_wait_done_kernel(int* my_flags, int** peer_flags,
+                                     int rank, int ranks, int epoch) {
+    if (threadIdx.x != 0) return;
+    __threadfence_system();
+    hcu_store_system(my_flags + 1, epoch);
+    for (int peer = 0; peer < ranks; ++peer) {
+        if (peer == rank) continue;
+        while (hcu_load_system(peer_flags[peer] + 1) < epoch) {
+        }
+    }
+}
+
+extern "C" int hcu_publish_wait(void* my_flags, void* peer_flags, int rank,
+                                int ranks, int epoch, hipStream_t stream) {
+    hcu_publish_wait_kernel<<<1, 1, 0, stream>>>(
+        (int*)my_flags, (int**)peer_flags, rank, ranks, epoch);
+    return (int)hipGetLastError();
+}
+
+extern "C" int hcu_wait_done(void* my_flags, void* peer_flags, int rank,
+                             int ranks, int epoch, hipStream_t stream) {
+    hcu_wait_done_kernel<<<1, 1, 0, stream>>>(
+        (int*)my_flags, (int**)peer_flags, rank, ranks, epoch);
+    return (int)hipGetLastError();
+}
+
 __global__ void hcu_gather_rows_fp8_kernel(const __hip_bfloat16* const* peers,
                                            const int32_t* route_src,
                                            const int32_t* route_token,
