@@ -74,8 +74,8 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                                     const int32_t* offsets,
                                     __hip_bfloat16* out,
                                     int K, int N) {
-    const int e = blockIdx.x;
-    const int nt = blockIdx.y;
+    const int e = blockIdx.y;
+    const int nt = blockIdx.x;
     const int start = offsets[e];
     const int end = offsets[e + 1];
     const int lane = threadIdx.x;
@@ -387,7 +387,7 @@ static int hcu_fp8_gemm_launch(const void* x, const void* x_scale,
                                const void* offsets, void* out,
                                int experts, int k, int n, hipStream_t stream) {
     if (experts <= 0 || n <= 0) return 0;
-    const dim3 grid(experts, (n + 31) / 32);
+    const dim3 grid((n + 31) / 32, experts);
     hcu_fp8_gemm_kernel<MT, STAGES><<<grid, HCU_MMA_THREADS, 0, stream>>>(
         (const __hip_fp8_e4m3*)x, (const float*)x_scale,
         (const __hip_fp8_e4m3*)w, (const float*)w_scale,

@@ -56,7 +56,11 @@ Mirrors the PPU structure with our own kernels:
   streams 512-byte B tiles instead of 32-byte segments strided by `K`.  The
   GEMM loads 8-byte A/B fragments with vectorized `uint2` reads, double-buffers
   the next K chunk and groups M tiles per B load.  B tiles use non-temporal
-  streaming loads because they are consumed once per expert.  Large EP groups use a 1Mx2N
+  streaming loads because they are consumed once per expert.  The grid uses
+  the N-tile index as `x` and the expert index as `y`, so all N tiles of one
+  expert run consecutively and stream that expert's tiled weight matrix
+  sequentially; this was materially faster than expert-fastest dispatch at
+  both 8 and 32 token/rank.  Large EP groups use a 1Mx2N
   variant with a smaller register footprint; small EP groups use 4Mx2N.
   Workgroup barriers use `s_waitcnt lgkmcnt(0); s_barrier` rather than
   `__syncthreads`, which also orders global memory on HCU.
@@ -185,13 +189,13 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 0.29 / 0.34 / 0.87 / 1.65 ms at 1 / 8 / 32 / 64 tokens |
-| Native FP8+IPC | 384-expert latency | 0.96 / 1.83 / 2.11 / 2.40 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 8-expert latency | 0.29 / 0.34 / 0.85 / 1.62 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 384-expert latency | 0.40 / 1.27 / 1.96 / 2.25 ms at 1 / 8 / 32 / 64 tokens |
 
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
-prefetch, and large EP groups use the low-register 1Mx2N variant.  Route
-metadata and the owner-side combine no longer touch padded ids or the full
-contribution buffer.  The native path still reads FP8 weights (twice the bytes
-of DeepGEMM's FP4 weights), so it is bandwidth-bound; DeepGEMM remains the
-production latency default.  The benchmark excludes the optional
-expert-statistics gather (it passes `stats=None`).
+prefetch, an expert-major CTA order and the low-register 1Mx2N variant for
+large EP groups.  Route metadata and the owner-side combine no longer touch
+padded ids or the full contribution buffer.  The native path still reads FP8
+weights (twice the bytes of DeepGEMM's FP4 weights), so it is bandwidth-bound;
+DeepGEMM remains the production latency default.  The benchmark excludes the
+optional expert-statistics gather (it passes `stats=None`).
