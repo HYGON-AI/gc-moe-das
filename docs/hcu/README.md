@@ -137,6 +137,10 @@ bash scripts/run_hcu.sh test --native --model dsv4.1-flash-192 --capacity 64 \
 bash scripts/run_hcu.sh bench --native --model dsv4.1-flash-192 --capacity 64 \
   --routed-fp8-group 128
 
+# 192-expert per-channel FP8 (matches DeepGEMM W8A8 quantization granularity)
+bash scripts/run_hcu.sh test --native --model dsv4.1-flash-192 --capacity 64
+bash scripts/run_hcu.sh bench --native --model dsv4.1-flash-192 --capacity 64
+
 # Fused BF16 shared expert
 bash scripts/run_hcu.sh test --native --shared --experts 8
 
@@ -209,7 +213,22 @@ predates W4A8.
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
 prefetch, an expert-major CTA order and the low-register 1Mx2N variant for
 large EP groups.  Route metadata and the owner-side combine no longer touch
-padded ids or the full contribution buffer.  The native path still reads FP8
-weights (twice the bytes of DeepGEMM's FP4 weights), so it is bandwidth-bound;
-DeepGEMM remains the production latency default.  The benchmark excludes the
-optional expert-statistics gather (it passes `stats=None`).
+padded ids or the full contribution buffer.  DeepGEMM remains the production
+latency default.  The benchmark excludes the optional expert-statistics gather
+(it passes `stats=None`).
+
+DeepGEMM exposes both W4A8 (FP4 weights with UE8M0 K32 scales) and W8A8
+(FP8 E4M3 weights with one FP32 scale per output channel, FP8 E4M3 activations
+with one FP32 scale per token).  The W8A8 path is the format-aligned
+comparison for native per-channel FP8:
+
+| 192-expert FP8 path | cosine | latency |
+| --- | --- | --- |
+| DeepGEMM W8A8 | 0.99873-0.99874 | 0.196 / 0.507 / 0.510 / 0.650 ms |
+| Native per-channel FP8 | 0.99864-0.99870 | 0.351 / 1.000 / 1.317 / 2.052 ms |
+| Native grouped FP8 K128 | 0.99862-0.99871 | 0.515 / 1.523 / 1.634 / 2.412 ms |
+
+Aligning the quantization granularity reduces the native gap from about
+2.6-3.7x (grouped K128) to 1.8-3.2x.  The remaining difference is kernel
+fusion and M-tile weight reuse: DeepGEMM runs the W8A8 dispatch, GEMM, SwiGLU,
+quantization and combine in its fused decode-phased kernel.
