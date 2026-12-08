@@ -33,9 +33,14 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     local_experts = sym_buffer.layout.local_experts
     max_routes = sym_buffer._native_route_src.numel()
     # Large EP groups have few rows per expert, so a single M tile is enough
-    # and the smaller register footprint gives more waves in flight.
-    gemm = (lib.hcu_fp8_gemm_small if local_experts >= 8
-            else lib.hcu_fp8_gemm)
+    # and the smaller register footprint gives more waves in flight.  Grouped
+    # FP8 weights carry FP32 K128 scales and use the per-group accumulator.
+    if l1_weights[1].dim() == 3:
+        gemm = lib.hcu_fp8_gemm_grouped
+    elif local_experts >= 8:
+        gemm = lib.hcu_fp8_gemm_small
+    else:
+        gemm = lib.hcu_fp8_gemm
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up

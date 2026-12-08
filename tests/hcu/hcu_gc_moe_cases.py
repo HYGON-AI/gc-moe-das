@@ -19,12 +19,16 @@ from gc_moe import (
 from gc_moe.layout.hcu_gc_moe import (
     mxfp4_to_u4_pair,
     pack_hcu_weights_from_u4,
+    quantize_fp8_grouped,
     sign_extend_u4,
+    tile_fp8_weights,
+    untilt_fp8_weight,
 )
 
 DEFAULT_TOKENS = (0, 1, 2, 4, 8, 16, 32, 64)
 MODEL_PRESETS = {
     'dsv4.1-flash': (5120, 2304, 384, 6),
+    'dsv4.1-flash-192': (5120, 2304, 192, 6),
     'dsv4.1-flash-dspark': (5120, 2304, 128, 3),
 }
 ROUTED_OPERATORS = {
@@ -111,6 +115,63 @@ def workload(rank, ranks, capacity, geometry, *, shared):
     return x, ids, weights, routed, shared_weights, shared_x
 
 
+def _grouped_pack(routed, group):
+    """Requantize the routed MXFP4 source to grouped FP8 with FP32 scales."""
+    packed = []
+    for pair in routed:
+        codes, scales = mxfp4_to_u4_pair(pair)
+        experts, rows, k = codes.shape
+        quantized = torch.empty((experts, rows, k),
+                                dtype=torch.float8_e4m3fn, device=codes.device)
+        grouped_scales = torch.empty((experts, k // group, rows),
+                                     dtype=torch.float32, device=codes.device)
+        for expert in range(experts):
+            source = (sign_extend_u4(codes[expert]).float()
+                      * scales[expert].unsqueeze(1))
+            q, s = quantize_fp8_grouped(source.unsqueeze(0), group)
+            quantized[expert].copy_(q[0])
+            grouped_scales[expert].copy_(s[0])
+        packed.append((tile_fp8_weights(quantized), grouped_scales))
+    return tuple(packed)
+
+
+def _dequant_grouped(tiled, scale, rows, k, group):
+    q = untilt_fp8_weight(tiled, rows, k).float().view(rows, k // group, group)
+    return (q * scale.permute(1, 0).unsqueeze(-1)).reshape(rows, k)
+
+
+def reference_routed_grouped(tokens, x, ids, weights, w1_tiled, s1,
+                             w2_tiled, s2, *, rank, local_experts,
+                             intermediate, clamp, group):
+    hidden = x.size(1)
+    if tokens == 0:
+        return torch.empty((0, hidden), dtype=torch.bfloat16, device=x.device)
+    xq, xs = quantize_int8_activation(x[:tokens])
+    xd = xq.float() * xs
+    slots = ids[:tokens].reshape(-1)
+    local = slots - rank * local_experts
+    flat_t = torch.arange(tokens, device=x.device).repeat_interleave(ids.size(1))
+    flat_w = weights[:tokens].reshape(-1)
+    out = torch.zeros((tokens, hidden), dtype=torch.float32, device=x.device)
+    for e in range(local_experts):
+        mask = local == e
+        if not bool(mask.any()):
+            continue
+        rows = flat_t[mask]
+        w1 = _dequant_grouped(w1_tiled[e], s1[e], 2 * intermediate, hidden, group)
+        w2 = _dequant_grouped(w2_tiled[e], s2[e], hidden, intermediate, group)
+        gate_up = (xd[rows] @ w1.T).to(torch.bfloat16).float()
+        gate, up = gate_up[:, :intermediate], gate_up[:, intermediate:]
+        gate = gate.clamp_max(clamp)
+        up = up.clamp(-clamp, clamp)
+        act = (gate * torch.sigmoid(gate)) * up
+        aq, asc = quantize_int8_activation(act.bfloat16())
+        ad = aq.float() * asc
+        down = (ad @ w2.T).to(torch.bfloat16)
+        out.index_add_(0, rows, down.float() * flat_w[mask].unsqueeze(1))
+    return out.to(torch.bfloat16)
+
+
 def reference_routed(tokens, x, ids, weights, codes1, scales1, codes2, scales2, *,
                      rank, local_experts, intermediate, clamp):
     hidden = x.size(1)
@@ -183,10 +244,20 @@ def check(args, group, *, routed_precision, shared):
     x, ids, weights, routed, shared_weights, shared_x = workload(
         rank, ranks, args.capacity, geometry, shared=shared)
 
-    codes1, scales1 = mxfp4_to_u4_pair(routed[0])
-    codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-    packed = pack_hcu_weights_from_u4((codes1, scales1), (codes2, scales2))
-    if local_experts == 1:
+    grouped = getattr(args, 'routed_fp8_group', None)
+    if grouped:
+        if grouped != 128:
+            raise ValueError('grouped FP8 routed weights support K128 only')
+        if os.environ.get('GC_MOE_HCU_BACKEND', 'deepgemm') != 'native':
+            raise ValueError('grouped FP8 routed weights need the native backend')
+        packed = _grouped_pack(routed, grouped)
+        codes1 = scales1 = codes2 = scales2 = None
+    else:
+        codes1, scales1 = mxfp4_to_u4_pair(routed[0])
+        codes2, scales2 = mxfp4_to_u4_pair(routed[1])
+        packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                          (codes2, scales2))
+    if local_experts == 1 and not grouped:
         # Exercise the public transform on the cheap smoke geometry.
         public = transform_weights_for_gc_moe_hcu(*routed)
         if not all(torch.equal(a, b) for left, right in zip(public, packed)
@@ -216,14 +287,25 @@ def check(args, group, *, routed_precision, shared):
             if shared:
                 shared_kwargs = dict(shared_l1_weights=shared_weights[0],
                                      shared_l2_weights=shared_weights[1])
-            decode(out, *packed, workspace, stats, activation_clamp=args.clamp,
-                   num_tokens_bound=args.capacity, **shared_kwargs)
+            decode_kwargs = dict(activation_clamp=args.clamp,
+                                 num_tokens_bound=args.capacity,
+                                 **shared_kwargs)
+            if grouped:
+                decode_kwargs['recipe'] = (1, 1, grouped)
+            decode(out, *packed, workspace, stats, **decode_kwargs)
             torch.cuda.synchronize()
 
-            expected = reference_routed(
-                tokens, x, ids, weights, codes1, scales1, codes2, scales2,
-                rank=rank, local_experts=local_experts, intermediate=intermediate,
-                clamp=args.clamp)
+            if grouped:
+                expected = reference_routed_grouped(
+                    tokens, x, ids, weights, packed[0][0], packed[0][1],
+                    packed[1][0], packed[1][1], rank=rank,
+                    local_experts=local_experts, intermediate=intermediate,
+                    clamp=args.clamp, group=grouped)
+            else:
+                expected = reference_routed(
+                    tokens, x, ids, weights, codes1, scales1, codes2, scales2,
+                    rank=rank, local_experts=local_experts,
+                    intermediate=intermediate, clamp=args.clamp)
             if shared:
                 shared_out = reference_shared(
                     tokens, shared_x, shared_weights, intermediate, args.clamp)
@@ -289,6 +371,9 @@ def main(*, routed_precision, shared=False):
     parser.add_argument('--model', choices=MODEL_PRESETS, default='dsv4.1-flash')
     parser.add_argument('--experts', type=int, default=None,
                         help='override the preset expert count (use 8 for a quick smoke)')
+    parser.add_argument('--routed-fp8-group', type=int, default=None,
+                        help='requantize routed experts to FP8 with this K group '
+                             '(native backend only)')
     parser.add_argument('--capacity', type=int, default=64)
     parser.add_argument('--tokens', type=int, nargs='+', default=DEFAULT_TOKENS)
     parser.add_argument('--clamp', type=float, default=10.0)

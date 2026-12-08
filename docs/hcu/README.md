@@ -82,6 +82,12 @@ Mirrors the PPU structure with our own kernels:
   `torch.cuda.synchronize`, no device-to-host copy and no RCCL metadata
   exchange.
 
+Routed experts accept either the MXFP4-derived per-channel FP8 layout or a
+grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
+128`).  The grouped kernel flushes the MMA accumulator into an FP32 total at
+every 128-element K boundary, then applies the per-token activation scale in
+the epilogue.
+
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
 `GC_MOE_HIPCC` overrides the compiler and `GC_MOE_HCU_ARCH` overrides the
@@ -124,6 +130,12 @@ bash scripts/run_hcu.sh test --native --experts 8 --capacity 64 --tokens 0 1 8 3
 # Full dsv4.1-flash geometry (EP8, 384 experts)
 bash scripts/run_hcu.sh test --deepgemm --model dsv4.1-flash --capacity 64
 bash scripts/run_hcu.sh test --native --model dsv4.1-flash --capacity 64
+
+# 192-expert geometry with grouped FP8 K128 routed weights (native)
+bash scripts/run_hcu.sh test --native --model dsv4.1-flash-192 --capacity 64 \
+  --routed-fp8-group 128
+bash scripts/run_hcu.sh bench --native --model dsv4.1-flash-192 --capacity 64 \
+  --routed-fp8-group 128
 
 # Fused BF16 shared expert
 bash scripts/run_hcu.sh test --native --shared --experts 8
@@ -191,6 +203,8 @@ predates W4A8.
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
 | Native FP8+IPC | 8-expert latency | 0.29 / 0.34 / 0.85 / 1.62 ms at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert latency | 0.40 / 1.27 / 1.96 / 2.25 ms at 1 / 8 / 32 / 64 tokens |
+| Native grouped FP8 K128 | 192-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.8e-3 |
+| Native grouped FP8 K128 | 192-expert latency | 0.52 / 1.51 / 1.65 / 2.41 ms at 1 / 8 / 32 / 64 tokens |
 
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
 prefetch, an expert-major CTA order and the low-register 1Mx2N variant for

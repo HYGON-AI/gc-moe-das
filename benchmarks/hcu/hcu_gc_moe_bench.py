@@ -12,6 +12,7 @@ from gc_moe import get_symm_buffer_for_gc_moe_hcu, hcu_fp4_fp4_gc_moe, hcu_fp8_f
 from gc_moe.layout.hcu_gc_moe import mxfp4_to_u4_pair, pack_hcu_weights_from_u4
 from tests.hcu.hcu_gc_moe_cases import (
     MODEL_PRESETS,
+    _grouped_pack,
     init_dist,
     workload,
 )
@@ -30,6 +31,9 @@ def main(*, routed_precision, shared=False):
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--iters', type=int, default=20)
     parser.add_argument('--clamp', type=float, default=10.0)
+    parser.add_argument('--routed-fp8-group', type=int, default=None,
+                        help='requantize routed experts to FP8 with this K group '
+                             '(native backend only)')
     parser.add_argument('--output-json', type=Path)
     args = parser.parse_args()
     if min(args.tokens) < 0 or max(args.tokens) > args.capacity:
@@ -45,9 +49,18 @@ def main(*, routed_precision, shared=False):
     geometry = (hidden, intermediate, num_experts, topk)
     x, ids, weights, routed, shared_weights, shared_x = workload(
         rank, ranks, args.capacity, geometry, shared=shared)
-    codes1, scales1 = mxfp4_to_u4_pair(routed[0])
-    codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-    packed = pack_hcu_weights_from_u4((codes1, scales1), (codes2, scales2))
+    grouped = args.routed_fp8_group
+    if grouped:
+        if grouped != 128:
+            raise ValueError('grouped FP8 routed weights support K128 only')
+        if os.environ.get('GC_MOE_HCU_BACKEND', 'deepgemm') != 'native':
+            raise ValueError('grouped FP8 routed weights need the native backend')
+        packed = _grouped_pack(routed, grouped)
+    else:
+        codes1, scales1 = mxfp4_to_u4_pair(routed[0])
+        codes2, scales2 = mxfp4_to_u4_pair(routed[1])
+        packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                          (codes2, scales2))
     workspace = get_symm_buffer_for_gc_moe_hcu(
         group, num_experts, args.capacity, topk, hidden, intermediate,
         num_shared_experts=int(shared), shared_fp8_fp8_ptpc=shared,
@@ -69,8 +82,12 @@ def main(*, routed_precision, shared=False):
                 if shared:
                     shared_kwargs = dict(shared_l1_weights=shared_weights[0],
                                          shared_l2_weights=shared_weights[1])
-                decode(out, *packed, workspace, None, activation_clamp=args.clamp,
-                       num_tokens_bound=args.capacity, **shared_kwargs)
+                step_kwargs = dict(activation_clamp=args.clamp,
+                                   num_tokens_bound=args.capacity,
+                                   **shared_kwargs)
+                if grouped:
+                    step_kwargs['recipe'] = (1, 1, grouped)
+                decode(out, *packed, workspace, None, **step_kwargs)
 
             for _ in range(args.warmup):
                 step()

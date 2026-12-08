@@ -171,6 +171,103 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
     }
 }
 
+// Grouped FP8 GEMM: per-token activation scale and one FP32 weight scale per
+// (output channel, K128 group).  The MMA accumulator is flushed into an FP32
+// total at every 128-element group boundary.
+__global__ void hcu_fp8_gemm_grouped_kernel(
+        const __hip_fp8_e4m3* x, const float* x_scale,
+        const __hip_fp8_e4m3* w, const float* w_scale,
+        const int32_t* offsets, __hip_bfloat16* out,
+        int K, int N) {
+    const int e = blockIdx.y;
+    const int nt = blockIdx.x;
+    const int start = offsets[e];
+    const int end = offsets[e + 1];
+    if (start >= end) return;
+    const int lane = threadIdx.x;
+    const int frag_row = lane & 0xf;
+    const int frag_col = (lane >> 4) << 3;
+    const int mtiles = (end - start + 15) >> 4;
+    const int ntiles = N >> 4;
+    const int ktiles = K >> 5;
+    const int groups = K >> 7;
+    __shared__ float tile[16 * 32];
+
+    for (int m0 = 0; m0 < mtiles; ++m0) {
+        const int row0 = start + (m0 << 4);
+        DUFragment<accumulator, 16, 16, 32, float> acc[2]{};
+        DUFragment<accumulator, 16, 16, 32, float> total[2]{};
+        uint2 a_cur;
+        uint2 a_next;
+        uint2 b_cur[2];
+        uint2 b_next[2];
+
+        auto load_chunk = [&](int k, uint2& af, uint2* bf) {
+            af = *reinterpret_cast<const uint2*>(
+                x + (int64_t)(row0 + frag_row) * K + k + frag_col);
+            const int64_t base =
+                (((int64_t)e * ntiles + nt * 2) * ktiles + (k >> 5)) * 512;
+            bf[0] = hcu_load_stream(reinterpret_cast<const unsigned long long*>(
+                w + base + frag_row * 32 + frag_col));
+            bf[1] = hcu_load_stream(reinterpret_cast<const unsigned long long*>(
+                w + base + (int64_t)ktiles * 512 +
+                frag_row * 32 + frag_col));
+        };
+        auto do_mma = [&](const uint2& af, const uint2* bf) {
+            DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
+            *reinterpret_cast<uint2*>(a.x) = af;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
+                *reinterpret_cast<uint2*>(b.x) = bf[n];
+                const auto c = acc[n];
+                du_mma_sync(acc[n], a, b, c);
+            }
+        };
+
+        load_chunk(0, a_cur, b_cur);
+        for (int g = 0; g < groups; ++g) {
+            acc[0] = DUFragment<accumulator, 16, 16, 32, float>{};
+            acc[1] = DUFragment<accumulator, 16, 16, 32, float>{};
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int next = (g << 7) + (kk << 5) + 32;
+                const int load_k = next < K ? next : K - 32;
+                load_chunk(load_k, a_next, b_next);
+                do_mma(a_cur, b_cur);
+                a_cur = a_next;
+                b_cur[0] = b_next[0];
+                b_cur[1] = b_next[1];
+            }
+            const int col = nt * 32 + (lane >> 4);
+            const int64_t sbase = ((int64_t)e * groups + g) * N + col;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    total[n].x[i] += acc[n].x[i] *
+                        w_scale[sbase + n * 16 + i * 4];
+            }
+        }
+
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+            du_store_matrix_sync(tile + n * 16, total[n], 32, mem_row_major);
+        hcu_workgroup_barrier();
+        for (int idx = lane; idx < 512; idx += blockDim.x) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            const int row = row0 + r;
+            const int col = nt * 32 + c;
+            if (row < end) {
+                const float value = tile[idx] * x_scale[row];
+                out[(int64_t)row * N + col] = __float2bfloat16(value);
+            }
+        }
+        hcu_workgroup_barrier();
+    }
+}
+
 __global__ void hcu_swiglu_fp8_kernel(const __hip_bfloat16* gate_up,
                                       uint8_t* act, float* act_scale,
                                       const int32_t* offsets, int experts,
@@ -409,6 +506,20 @@ extern "C" int hcu_fp8_gemm_small(const void* x, const void* x_scale,
                                   hipStream_t stream) {
     return hcu_fp8_gemm_launch<1, 2>(x, x_scale, w, w_scale, offsets, out,
                                      experts, k, n, stream);
+}
+
+extern "C" int hcu_fp8_gemm_grouped(const void* x, const void* x_scale,
+                                    const void* w, const void* w_scale,
+                                    const void* offsets, void* out,
+                                    int experts, int k, int n,
+                                    hipStream_t stream) {
+    if (experts <= 0 || n <= 0 || (k & 127)) return 0;
+    const dim3 grid((n + 31) / 32, experts);
+    hcu_fp8_gemm_grouped_kernel<<<grid, HCU_MMA_THREADS, 0, stream>>>(
+        (const __hip_fp8_e4m3*)x, (const float*)x_scale,
+        (const __hip_fp8_e4m3*)w, (const float*)w_scale,
+        (const int32_t*)offsets, (__hip_bfloat16*)out, k, n);
+    return (int)hipGetLastError();
 }
 
 extern "C" int hcu_swiglu_fp8(const void* gate_up, void* act, void* act_scale,

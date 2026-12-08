@@ -181,6 +181,44 @@ def _tile_fp8_weight(code, rows, k):
     return code.view(rows // 16, 16, k // 32, 32).permute(0, 2, 1, 3)
 
 
+FP8_GROUP_K = 128
+
+
+def quantize_fp8_grouped(weight, group=FP8_GROUP_K):
+    """Quantize ``[E, N, K]`` weights to FP8 with FP32 K-group scales.
+
+    Returns ``(fp8 [E, N, K], scale [E, K/group, N])``.  The scale layout is
+    group-major so a GEMM block can read the 32 scales of its N tile
+    contiguously.
+    """
+    experts, rows, k = weight.shape
+    if group <= 0 or k % group:
+        raise ValueError('K must be divisible by the FP8 group size')
+    values = weight.float().view(experts, rows, k // group, group)
+    scale = values.abs().amax(dim=-1).clamp_min(1e-10) / 448.0
+    codes = (values / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(
+        torch.float8_e4m3fn).view(experts, rows, k).contiguous()
+    return codes, scale.permute(0, 2, 1).contiguous()
+
+
+def tile_fp8_weights(weight):
+    """Permute FP8 ``[E, N, K]`` into the native 16x32 K-major tile order."""
+    experts, rows, k = weight.shape
+    if rows % 16 or k % 32:
+        raise ValueError('native FP8 weights need N % 16 == 0 and K % 32 == 0')
+    codes = weight.view(torch.uint8)
+    return codes.view(experts, rows // 16, 16, k // 32, 32).permute(
+        0, 1, 3, 2, 4).contiguous().view(
+            experts, rows, k).view(torch.float8_e4m3fn)
+
+
+def untilt_fp8_weight(tiled, rows, k):
+    """Inverse of :func:`tile_fp8_weights` for one expert."""
+    codes = tiled.view(torch.uint8).view(rows // 16, k // 32, 16, 32).permute(
+        0, 2, 1, 3).reshape(rows, k)
+    return codes.view(torch.float8_e4m3fn)
+
+
 def pack_fp8_weights_from_u4(l1_pair, l2_pair):
     """Requantize INT4 expert weights to tiled E4M3.
 

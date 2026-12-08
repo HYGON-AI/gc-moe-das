@@ -35,15 +35,24 @@ def get_symm_buffer_for_gc_moe_hcu(*args, **kwargs):
 def _routed_weight(pair, experts, n, k, device, backend):
     if (not isinstance(pair, (tuple, list)) or len(pair) != 2
             or any(not isinstance(tensor, torch.Tensor) for tensor in pair)):
-        raise ValueError('expected (packed weight, per-channel scale) pairs')
+        raise ValueError('expected (packed weight, scale) pairs')
     packed, scale = pair
     if backend == 'native':
-        check_tensor(packed, (experts, n, k), torch.uint8, device)
+        if packed.dtype not in (torch.uint8, torch.float8_e4m3fn):
+            raise ValueError('native routed weights need FP8 bytes')
+        check_tensor(packed, (experts, n, k), packed.dtype, device)
     else:
         if packed.dtype not in (torch.int8, torch.uint8):
             raise ValueError('DeepGEMM routed weights need packed int8/uint8 bytes')
         check_tensor(packed, (experts, n, k // 2), packed.dtype, device)
-    check_tensor(scale, (experts, n), torch.float32, device)
+    if scale.ndim == 2:
+        check_tensor(scale, (experts, n), torch.float32, device)
+    elif scale.ndim == 3:
+        if k % 128:
+            raise ValueError('grouped FP8 scales need K divisible by 128')
+        check_tensor(scale, (experts, k // 128, n), torch.float32, device)
+    else:
+        raise ValueError('expected per-channel or grouped FP32 routed scales')
     return packed, scale
 
 
@@ -73,8 +82,10 @@ def validate_call(y, l1_weights, l2_weights, sym_buffer, stats, recipe, activati
         raise ValueError('workspace routed precision differs from the requested operator')
 
     device = sym_buffer._device
-    if (recipe is not None and tuple(recipe) != (1, 1, 32)) or activation != 'swiglu':
-        raise ValueError('HCU GC MoE supports the MXFP4 routed recipe and SwiGLU only')
+    if (recipe is not None and tuple(recipe) not in ((1, 1, 32), (1, 1, 128))) \
+            or activation != 'swiglu':
+        raise ValueError('HCU GC MoE supports MXFP4 K32 or grouped FP8 K128 '
+                         'routed weights and SwiGLU only')
     if torch.cuda.current_device() != device.index:
         raise ValueError('current device differs from the workspace device')
     clamp = inf if activation_clamp is None else float(activation_clamp)
