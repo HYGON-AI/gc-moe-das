@@ -19,6 +19,12 @@
 
 using namespace du::dumma;
 
+// LDS-only workgroup barrier.  __syncthreads also orders global memory on
+// HCU; the FP8 kernels only share LDS tiles between waves.
+__device__ __forceinline__ void hcu_workgroup_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
 __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
                                              uint8_t* out, float* scale,
                                              int rows, int hidden) {
@@ -32,14 +38,14 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
     for (int i = tid; i < hidden; i += blockDim.x)
         local = fmaxf(local, fabsf(__bfloat162float(src[i])));
     smem[tid] = local;
-    __syncthreads();
+    hcu_workgroup_barrier();
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-        __syncthreads();
+        hcu_workgroup_barrier();
     }
     const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
     if (tid == 0) scale[row] = s;
-    __syncthreads();
+    hcu_workgroup_barrier();
 
     uint8_t* dst = out + (int64_t)row * hidden;
     for (int i = tid; i < hidden; i += blockDim.x) {
@@ -48,6 +54,7 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
     }
 }
 
+template <int MT, int STAGES>
 __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                                     const float* x_scale,
                                     const __hip_fp8_e4m3* w,
@@ -63,20 +70,20 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
     const int frag_row = lane & 0xf;
     const int frag_col = (lane >> 4) << 3;
     const int mtiles = (end - start + 15) / 16;
-    __shared__ float tile[16 * 16];
+    const int ntiles = N >> 4;
+    const int ktiles = K >> 5;
+    __shared__ float tile[16 * 32];
 
-    for (int m0 = 0; m0 < mtiles; m0 += 4) {
+    for (int m0 = 0; m0 < mtiles; m0 += MT) {
         const int left = mtiles - m0;
-        const int nm = left < 4 ? left : 4;
-        DUFragment<accumulator, 16, 16, 32, float> acc[4]{};
-        uint2 cur_a[4];
-        uint2 next_a[4];
-        uint2 cur_b;
-        uint2 next_b;
+        const int nm = left < MT ? left : MT;
+        DUFragment<accumulator, 16, 16, 32, float> acc[MT][2]{};
+        uint2 a[STAGES][MT]{};
+        uint2 b[STAGES][2]{};
 
-        auto load_chunk = [&](int k, uint2* a_frag, uint2& b_frag) {
+        auto load_chunk = [&](int k, uint2* a_frag, uint2* b_frag) {
 #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < MT; ++m) {
                 if (m < nm) {
                     const int row0 = start + (m0 + m) * 16;
                     int row = row0 + frag_row;
@@ -85,52 +92,67 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                         x + (int64_t)row * K + k + frag_col);
                 }
             }
-            b_frag = *reinterpret_cast<const uint2*>(
-                w + ((int64_t)e * N + nt * 16 + frag_row) * K + k + frag_col);
+            const int kt = k >> 5;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int64_t base =
+                    (((int64_t)e * ntiles + nt * 2 + n) * ktiles + kt) * 512;
+                b_frag[n] = *reinterpret_cast<const uint2*>(
+                    w + base + frag_row * 32 + frag_col);
+            }
         };
 
-        load_chunk(0, cur_a, cur_b);
-        for (int k = 0; k < K; k += 32) {
-            const bool more = k + 32 < K;
-            if (more) load_chunk(k + 32, next_a, next_b);
 #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+        for (int s = 0; s < STAGES - 1; ++s) {
+            if (s * 32 < K) load_chunk(s * 32, a[s], b[s]);
+        }
+        for (int k = 0; k < K; k += 32) {
+            const int next = k + (STAGES - 1) * 32;
+            if (next < K) load_chunk(next, a[STAGES - 1], b[STAGES - 1]);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
                 if (m < nm) {
-                    DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> a;
-                    DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> b;
-                    *reinterpret_cast<uint2*>(a.x) = cur_a[m];
-                    *reinterpret_cast<uint2*>(b.x) = cur_b;
-                    const auto c = acc[m];
-                    du_mma_sync(acc[m], a, b, c);
+                    DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> af;
+                    *reinterpret_cast<uint2*>(af.x) = a[0][m];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> bf;
+                        *reinterpret_cast<uint2*>(bf.x) = b[0][n];
+                        const auto c = acc[m][n];
+                        du_mma_sync(acc[m][n], af, bf, c);
+                    }
                 }
             }
-            if (more) {
 #pragma unroll
-                for (int m = 0; m < 4; ++m) {
-                    if (m < nm) cur_a[m] = next_a[m];
-                }
-                cur_b = next_b;
+            for (int s = 0; s < STAGES - 1; ++s) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) a[s][m] = a[s + 1][m];
+#pragma unroll
+                for (int n = 0; n < 2; ++n) b[s][n] = b[s + 1][n];
             }
         }
 
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < MT; ++m) {
             if (m < nm) {
-                du_store_matrix_sync(tile, acc[m], 16, mem_row_major);
-                __syncthreads();
                 const int row0 = start + (m0 + m) * 16;
-                for (int idx = lane; idx < 256; idx += blockDim.x) {
-                    const int r = idx / 16;
-                    const int c = idx % 16;
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    du_store_matrix_sync(tile + n * 16, acc[m][n], 32,
+                                         mem_row_major);
+                hcu_workgroup_barrier();
+                for (int idx = lane; idx < 512; idx += blockDim.x) {
+                    const int r = idx / 32;
+                    const int c = idx % 32;
                     const int row = row0 + r;
-                    const int col = nt * 16 + c;
-                    if (row < end) {
+                    const int col = nt * 32 + c;
+                    if (row < end && col < N) {
                         const float value = tile[idx] * x_scale[row] *
                                             w_scale[(int64_t)e * N + col];
                         out[(int64_t)row * N + col] = __float2bfloat16(value);
                     }
                 }
-                __syncthreads();
+                hcu_workgroup_barrier();
             }
         }
     }
@@ -155,14 +177,14 @@ __global__ void hcu_swiglu_fp8_kernel(const __hip_bfloat16* gate_up,
             local = fmaxf(local, fabsf(value));
         }
         smem[tid] = local;
-        __syncthreads();
+        hcu_workgroup_barrier();
         for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
             if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-            __syncthreads();
+            hcu_workgroup_barrier();
         }
         const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
         if (tid == 0) act_scale[row] = s;
-        __syncthreads();
+        hcu_workgroup_barrier();
         uint8_t* dst = act + (int64_t)row * intermediate;
         for (int i = tid; i < intermediate; i += blockDim.x) {
             float gate = __bfloat162float(src[i]);
@@ -173,7 +195,7 @@ __global__ void hcu_swiglu_fp8_kernel(const __hip_bfloat16* gate_up,
             __hip_fp8_e4m3 code(value / s);
             dst[i] = *reinterpret_cast<uint8_t*>(&code);
         }
-        __syncthreads();
+        hcu_workgroup_barrier();
     }
 }
 
@@ -191,15 +213,15 @@ __global__ void hcu_quantize_rows_kernel(const __hip_bfloat16* x, int8_t* out,
     for (int i = tid; i < hidden; i += blockDim.x)
         local = fmaxf(local, fabsf(__bfloat162float(src[i])));
     smem[tid] = local;
-    __syncthreads();
+    hcu_workgroup_barrier();
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-        __syncthreads();
+        hcu_workgroup_barrier();
     }
     const float amax = fmaxf(smem[0], 1e-4f);
     const float s = (float)((double)amax / 127.0);
     if (tid == 0) scale[row] = s;
-    __syncthreads();
+    hcu_workgroup_barrier();
 
     int8_t* dst = out + (int64_t)row * hidden;
     for (int i = tid; i < hidden; i += blockDim.x) {
@@ -256,7 +278,7 @@ __global__ void hcu_w4a8_gemm_kernel(const int8_t* x, const float* x_scale,
             }
             Bs[i] = value;
         }
-        __syncthreads();
+        hcu_workgroup_barrier();
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int m = out_m[j];
@@ -267,7 +289,7 @@ __global__ void hcu_w4a8_gemm_kernel(const int8_t* x, const float* x_scale,
                 value += (int32_t)As[m * HCU_BK + k] * (int32_t)Bs[k * HCU_BN + n];
             acc[j] = value;
         }
-        __syncthreads();
+        hcu_workgroup_barrier();
     }
 
 #pragma unroll
@@ -305,15 +327,15 @@ __global__ void hcu_swiglu_quant_kernel(const __hip_bfloat16* gate_up,
         local = fmaxf(local, fabsf(__bfloat162float(rounded)));
     }
     smem[tid] = local;
-    __syncthreads();
+    hcu_workgroup_barrier();
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-        __syncthreads();
+        hcu_workgroup_barrier();
     }
     const float amax = fmaxf(smem[0], 1e-4f);
     const float s = (float)((double)amax / 127.0);
     if (tid == 0) act_scale[row] = s;
-    __syncthreads();
+    hcu_workgroup_barrier();
 
     int8_t* qdst = act_q + (int64_t)row * intermediate;
     for (int i = tid; i < intermediate; i += blockDim.x) {
@@ -346,16 +368,34 @@ extern "C" int hcu_quantize_rows_fp8(const void* x, void* out, void* scale,
     return (int)hipGetLastError();
 }
 
-extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
-                            const void* w_scale, const void* offsets, void* out,
-                            int experts, int k, int n, hipStream_t stream) {
+template <int MT, int STAGES>
+static int hcu_fp8_gemm_launch(const void* x, const void* x_scale,
+                               const void* w, const void* w_scale,
+                               const void* offsets, void* out,
+                               int experts, int k, int n, hipStream_t stream) {
     if (experts <= 0 || n <= 0) return 0;
-    const dim3 grid(experts, (n + 15) / 16);
-    hcu_fp8_gemm_kernel<<<grid, HCU_MMA_THREADS, 0, stream>>>(
+    const dim3 grid(experts, (n + 31) / 32);
+    hcu_fp8_gemm_kernel<MT, STAGES><<<grid, HCU_MMA_THREADS, 0, stream>>>(
         (const __hip_fp8_e4m3*)x, (const float*)x_scale,
         (const __hip_fp8_e4m3*)w, (const float*)w_scale,
         (const int32_t*)offsets, (__hip_bfloat16*)out, k, n);
     return (int)hipGetLastError();
+}
+
+extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
+                            const void* w_scale, const void* offsets, void* out,
+                            int experts, int k, int n, hipStream_t stream) {
+    return hcu_fp8_gemm_launch<4, 2>(x, x_scale, w, w_scale, offsets, out,
+                                     experts, k, n, stream);
+}
+
+extern "C" int hcu_fp8_gemm_small(const void* x, const void* x_scale,
+                                  const void* w, const void* w_scale,
+                                  const void* offsets, void* out,
+                                  int experts, int k, int n,
+                                  hipStream_t stream) {
+    return hcu_fp8_gemm_launch<1, 2>(x, x_scale, w, w_scale, offsets, out,
+                                     experts, k, n, stream);
 }
 
 extern "C" int hcu_swiglu_fp8(const void* gate_up, void* act, void* act_scale,
@@ -600,14 +640,14 @@ __global__ void hcu_gather_rows_fp8_kernel(const __hip_bfloat16* const* peers,
         for (int i = tid; i < hidden; i += blockDim.x)
             local = fmaxf(local, fabsf(__bfloat162float(src[i])));
         smem[tid] = local;
-        __syncthreads();
+        hcu_workgroup_barrier();
         for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
             if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-            __syncthreads();
+            hcu_workgroup_barrier();
         }
         const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
         if (tid == 0) scale[row] = s;
-        __syncthreads();
+        hcu_workgroup_barrier();
         uint8_t* dst = out + (int64_t)row * hidden;
         for (int i = tid; i < hidden; i += blockDim.x) {
             __hip_fp8_e4m3 code(__bfloat162float(src[i]) / s);
@@ -637,10 +677,11 @@ __global__ void hcu_scatter_contrib_kernel(float* const* peers,
 }
 
 __global__ void hcu_combine_owners_kernel(const float* contrib,
+                                          const int32_t* ids,
                                           const float* weights,
                                           __hip_bfloat16* out, int tokens,
                                           int topk, int hidden, int ranks,
-                                          int capacity) {
+                                          int local_experts, int capacity) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = tokens * hidden;
     if (idx >= total) return;
@@ -648,11 +689,12 @@ __global__ void hcu_combine_owners_kernel(const float* contrib,
     const int h = idx % hidden;
     float value = 0.0f;
     for (int k = 0; k < topk; ++k) {
-        float owner_sum = 0.0f;
-        for (int o = 0; o < ranks; ++o)
-            owner_sum += contrib[((((int64_t)o * capacity + t) * topk + k) *
-                                  hidden) + h];
-        value += owner_sum * weights[t * topk + k];
+        const int expert = ids[t * topk + k];
+        if (expert < 0) continue;
+        const int owner = expert / local_experts;
+        if (owner >= ranks) continue;
+        value += contrib[(((int64_t)owner * capacity + t) * topk + k) *
+                         hidden + h] * weights[t * topk + k];
     }
     out[idx] = __float2bfloat16(value);
 }
@@ -688,14 +730,17 @@ extern "C" int hcu_scatter_contrib(void** peers, const void* down,
     return (int)hipGetLastError();
 }
 
-extern "C" int hcu_combine_owners(const void* contrib, const void* weights,
-                                  void* out, int tokens, int topk, int hidden,
-                                  int ranks, int capacity, hipStream_t stream) {
+extern "C" int hcu_combine_owners(const void* contrib, const void* ids,
+                                  const void* weights, void* out, int tokens,
+                                  int topk, int hidden, int ranks,
+                                  int local_experts, int capacity,
+                                  hipStream_t stream) {
     const int total = tokens * hidden;
     if (total <= 0) return 0;
     const int blocks = (total + HCU_THREADS - 1) / HCU_THREADS;
     hcu_combine_owners_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
-        (const float*)contrib, (const float*)weights, (__hip_bfloat16*)out,
-        tokens, topk, hidden, ranks, capacity);
+        (const float*)contrib, (const int32_t*)ids, (const float*)weights,
+        (__hip_bfloat16*)out, tokens, topk, hidden, ranks, local_experts,
+        capacity);
     return (int)hipGetLastError();
 }

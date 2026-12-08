@@ -32,10 +32,14 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     intermediate = sym_buffer.intermediate_hidden
     local_experts = sym_buffer.layout.local_experts
     max_routes = sym_buffer._native_route_src.numel()
+    # Large EP groups have few rows per expert, so a single M tile is enough
+    # and the smaller register footprint gives more waves in flight.
+    gemm = (lib.hcu_fp8_gemm_small if local_experts >= 8
+            else lib.hcu_fp8_gemm)
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
-    _check(lib, lib.hcu_fp8_gemm(
+    _check(lib, gemm(
         ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
         ctypes.c_void_p(l1_weights[0].data_ptr()),
@@ -55,7 +59,7 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         stream), 'swiglu')
 
     down = sym_buffer._native_down
-    _check(lib, lib.hcu_fp8_gemm(
+    _check(lib, gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
         ctypes.c_void_p(l2_weights[0].data_ptr()),
@@ -260,18 +264,10 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     stream = _stream(device)
     max_routes = sym_buffer._native_route_src.numel()
 
-    state.x_all.zero_()
     if tokens:
         state.x_all[:tokens].copy_(sym_buffer.x[:tokens])
-    state.contrib.zero_()
-    ids_pad = sym_buffer._native_ids_pad
-    ids_pad.fill_(-1)
-    if tokens:
-        ids_pad[:tokens, :topk].copy_(
+        state.ids_all[:tokens].copy_(
             sym_buffer.topk_idx[:tokens, :topk].to(torch.int32))
-    invalid = (ids_pad < 0) | (ids_pad >= sym_buffer.num_experts)
-    ids_pad[invalid] = -1
-    state.ids_all.copy_(ids_pad)
 
     state.epoch += 1
     _check(lib, lib.hcu_publish_wait(
@@ -282,7 +278,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     _check(lib, lib.hcu_gather_ids(
         ctypes.c_void_p(state.peer_ids.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ranks, capacity * topk, stream), 'gather ids')
+        ranks, tokens * topk, stream), 'gather ids')
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
@@ -291,7 +287,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     _check(lib, lib.hcu_count_routes(
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
         ctypes.c_void_p(counts.data_ptr()),
-        rank, local_experts, ranks, capacity, topk, stream), 'count routes')
+        rank, local_experts, ranks, tokens, topk, stream), 'count routes')
     _check(lib, lib.hcu_prefix_offsets(
         ctypes.c_void_p(counts.data_ptr()),
         ctypes.c_void_p(offsets.data_ptr()),
@@ -303,7 +299,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
-        rank, local_experts, ranks, capacity, topk, stream), 'build routes')
+        rank, local_experts, ranks, tokens, topk, stream), 'build routes')
 
     _check(lib, lib.hcu_gather_rows_fp8(
         ctypes.c_void_p(state.peer_x.data_ptr()),
@@ -335,9 +331,11 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     if tokens:
         _check(lib, lib.hcu_combine_owners(
             ctypes.c_void_p(state.contrib.data_ptr()),
+            ctypes.c_void_p(state.ids_all.data_ptr()),
             ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
             ctypes.c_void_p(y.data_ptr()),
-            tokens, topk, hidden, ranks, capacity, stream), 'combine')
+            tokens, topk, hidden, ranks, local_experts, capacity, stream),
+            'combine')
     if stats is not None:
         stats.add_(counts.to(dtype=stats.dtype))
     if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':

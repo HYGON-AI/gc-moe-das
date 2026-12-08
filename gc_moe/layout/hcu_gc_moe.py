@@ -174,8 +174,20 @@ def pack_hcu_weights_from_u4(l1_pair, l2_pair):
     return pack_fp8_weights_from_u4(l1_pair, l2_pair)
 
 
+def _tile_fp8_weight(code, rows, k):
+    """Reorder an FP8 ``[rows, k]`` matrix into 16x32 K-major tiles."""
+    if rows % 16 or k % 32:
+        raise ValueError('native FP8 weights need rows % 16 == 0 and k % 32 == 0')
+    return code.view(rows // 16, 16, k // 32, 32).permute(0, 2, 1, 3)
+
+
 def pack_fp8_weights_from_u4(l1_pair, l2_pair):
-    """Requantize INT4 expert weights to E4M3 with one scale per output row."""
+    """Requantize INT4 expert weights to tiled E4M3.
+
+    Each ``16x32`` FP8 tile is contiguous so a GEMM block streams its B
+    operand with fully coalesced 512-byte tile loads instead of 32-byte
+    segments strided by ``K``.
+    """
     codes1, scales1 = l1_pair
     codes2, scales2 = l2_pair
     experts, rows, hidden = codes1.shape
@@ -183,24 +195,29 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
     if rows != 2 * intermediate or codes2.shape[-2] != hidden:
         raise ValueError('invalid routed weight shapes for the FP8 native backend')
     device = codes1.device
-    w1_codes = torch.empty((experts, rows, hidden), dtype=torch.uint8, device=device)
+    w1_codes = torch.empty(
+        (experts, rows // 16, hidden // 32, 16, 32),
+        dtype=torch.uint8, device=device)
     w1_scales = torch.empty((experts, rows), dtype=torch.float32, device=device)
-    w2_codes = torch.empty((experts, hidden, intermediate), dtype=torch.uint8, device=device)
+    w2_codes = torch.empty(
+        (experts, hidden // 16, intermediate // 32, 16, 32),
+        dtype=torch.uint8, device=device)
     w2_scales = torch.empty((experts, hidden), dtype=torch.float32, device=device)
     for expert in range(experts):
         gate_up = sign_extend_u4(codes1[expert]).float() * scales1[expert].unsqueeze(1)
         scale1 = gate_up.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
         code1 = (gate_up / scale1).clamp(-448.0, 448.0).to(
             torch.float8_e4m3fn).view(torch.uint8)
-        w1_codes[expert].copy_(code1)
+        w1_codes[expert].copy_(_tile_fp8_weight(code1, rows, hidden))
         w1_scales[expert].copy_(scale1.squeeze(1))
         down = sign_extend_u4(codes2[expert]).float() * scales2[expert].unsqueeze(1)
         scale2 = down.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
         code2 = (down / scale2).clamp(-448.0, 448.0).to(
             torch.float8_e4m3fn).view(torch.uint8)
-        w2_codes[expert].copy_(code2)
+        w2_codes[expert].copy_(_tile_fp8_weight(code2, hidden, intermediate))
         w2_scales[expert].copy_(scale2.squeeze(1))
-    return ((w1_codes, w1_scales), (w2_codes, w2_scales))
+    return ((w1_codes.view(experts, rows, hidden), w1_scales),
+            (w2_codes.view(experts, hidden, intermediate), w2_scales))
 
 
 def pack_native_weights_from_u4(l1_pair, l2_pair):

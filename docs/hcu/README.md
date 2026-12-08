@@ -52,9 +52,13 @@ Mirrors the PPU structure with our own kernels:
 
 - `decode.cu`: per-token FP8 row quantization, grouped FP8 MMA GEMM using the
   DTK `du_mma` 16x16x32 builtins, SwiGLU + FP8 quantization, weighted combine.
-  The GEMM loads 8-byte A/B fragments with vectorized `uint2` global reads,
-  prefetches the next K chunk while the current MMA runs, and groups four M
-  tiles per B weight load.
+  Routed weights are packed into contiguous 16x32 K-major tiles, so a block
+  streams 512-byte B tiles instead of 32-byte segments strided by `K`.  The
+  GEMM loads 8-byte A/B fragments with vectorized `uint2` reads, double-buffers
+  the next K chunk and groups M tiles per B load.  Large EP groups use a 1Mx2N
+  variant with a smaller register footprint; small EP groups use 4Mx2N.
+  Workgroup barriers use `s_waitcnt lgkmcnt(0); s_barrier` rather than
+  `__syncthreads`, which also orders global memory on HCU.
 - `ipc.py`: HIP IPC uncached symmetric buffers.  Each rank publishes its
   activation rows into its own buffer; peers pull routed rows through HIP IPC
   pointers.  Expert contributions are scattered into each source rank's peer
@@ -62,12 +66,16 @@ Mirrors the PPU structure with our own kernels:
 - `moe.py`: route construction, local expert launch, scatter and combine.
   Top-k ids are published in an uncached IPC buffer; route counting, prefix
   offsets and route construction run entirely in HIP kernels on the device.
-  Activation rows and contributions move over HIP IPC.  Synchronization uses
-  a per-rank uncached epoch flag array: `publish_wait` sets the local ready
-  epoch with system-scope release and spins on peer ready epochs, and
-  `wait_done` does the same for scattered contributions.  The decode path has
-  no host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
-  RCCL metadata exchange.
+  Only the actual token count is exchanged, so the padding rows no longer need
+  to be filled or scanned.  Combine reads the single owning rank's
+  contribution for each route, which also removes the per-call zeroing of the
+  full contribution buffer.  Activation rows and contributions move over HIP
+  IPC.  Synchronization uses a per-rank uncached epoch flag array:
+  `publish_wait` sets the local ready epoch with system-scope release and spins
+  on peer ready epochs, and `wait_done` does the same for scattered
+  contributions.  The decode path has no host barrier, no
+  `torch.cuda.synchronize`, no device-to-host copy and no RCCL metadata
+  exchange.
 
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
@@ -176,10 +184,13 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 0.44 / 0.55 / 1.31 / 2.37 ms at 1 / 8 / 32 / 64 tokens |
-| Native FP8+IPC | 384-expert latency | 2.29 / 4.22 / 4.89 / 5.50 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 8-expert latency | 0.29 / 0.34 / 0.87 / 1.65 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 384-expert latency | 0.96 / 1.83 / 2.11 / 2.40 ms at 1 / 8 / 32 / 64 tokens |
 
-The native FP8 GEMM now uses vectorized fragment loads, double-buffered K
-prefetch and four-M-tile weight reuse.  The DeepGEMM backend remains faster
-for production latency.  The benchmark excludes the
-optional expert-statistics gather (it passes `stats=None`).
+The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
+prefetch, and large EP groups use the low-register 1Mx2N variant.  Route
+metadata and the owner-side combine no longer touch padded ids or the full
+contribution buffer.  The native path still reads FP8 weights (twice the bytes
+of DeepGEMM's FP4 weights), so it is bandwidth-bound; DeepGEMM remains the
+production latency default.  The benchmark excludes the optional
+expert-statistics gather (it passes `stats=None`).

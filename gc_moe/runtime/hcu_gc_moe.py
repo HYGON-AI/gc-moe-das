@@ -88,7 +88,6 @@ class HCUGCSymmBuffer:
         self._native_act_q = None
         self._native_act_scale = None
         self._native_down = None
-        self._native_ids_pad = None
         self._native_ids_g = None
         self._native_route_counts = None
         self._native_route_offsets = None
@@ -126,8 +125,6 @@ class HCUGCSymmBuffer:
                 (max_routes,), dtype=torch.float32, device=device)
             self._native_down = torch.empty(
                 (max_routes, hidden), dtype=torch.bfloat16, device=device)
-            self._native_ids_pad = torch.full(
-                (capacity, num_topk), -1, dtype=torch.int32, device=device)
             self._native_ids_g = torch.empty(
                 (ranks, capacity, num_topk), dtype=torch.int32, device=device)
             self._native_route_counts = torch.empty(
