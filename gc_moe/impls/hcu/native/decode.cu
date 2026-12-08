@@ -66,14 +66,46 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
     }
 }
 
-template <int MT, int STAGES>
+__global__ void hcu_quantize_routes_fp8_kernel(const __hip_bfloat16* x,
+                                               uint8_t* out, float* scale,
+                                               const int32_t* offsets,
+                                               int experts, int hidden) {
+    const int total = offsets[experts];
+    for (int row = blockIdx.x; row < total; row += gridDim.x) {
+        const int tid = threadIdx.x;
+        const __hip_bfloat16* src = x + (int64_t)row * hidden;
+        __shared__ float smem[HCU_THREADS];
+
+        float local = 0.0f;
+        for (int i = tid; i < hidden; i += blockDim.x)
+            local = fmaxf(local, fabsf(__bfloat162float(src[i])));
+        smem[tid] = local;
+        hcu_workgroup_barrier();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride)
+                smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+            hcu_workgroup_barrier();
+        }
+        const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
+        if (tid == 0) scale[row] = s;
+        hcu_workgroup_barrier();
+
+        uint8_t* dst = out + (int64_t)row * hidden;
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            __hip_fp8_e4m3 code(__bfloat162float(src[i]) / s);
+            dst[i] = *reinterpret_cast<uint8_t*>(&code);
+        }
+    }
+}
+
+template <int MT, int STAGES, bool FUSE_L1 = false>
 __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                                     const float* x_scale,
                                     const __hip_fp8_e4m3* w,
                                     const float* w_scale,
                                     const int32_t* offsets,
                                     __hip_bfloat16* out,
-                                    int K, int N) {
+                                    int K, int N, float clamp) {
     const int e = blockIdx.y;
     const int nt = blockIdx.x;
     const int start = offsets[e];
@@ -154,15 +186,40 @@ __global__ void hcu_fp8_gemm_kernel(const __hip_fp8_e4m3* x,
                     du_store_matrix_sync(tile + n * 16, acc[m][n], 32,
                                          mem_row_major);
                 hcu_workgroup_barrier();
-                for (int idx = lane; idx < 512; idx += blockDim.x) {
-                    const int r = idx / 32;
-                    const int c = idx % 32;
-                    const int row = row0 + r;
-                    const int col = nt * 32 + c;
-                    if (row < end && col < N) {
-                        const float value = tile[idx] * x_scale[row] *
-                                            w_scale[(int64_t)e * N + col];
-                        out[(int64_t)row * N + col] = __float2bfloat16(value);
+                if constexpr (FUSE_L1) {
+                    const int mid_cols = N >> 1;
+                    for (int idx = lane; idx < 256; idx += blockDim.x) {
+                        const int r = idx >> 4;
+                        const int c = idx & 15;
+                        const int row = row0 + r;
+                        const int col = nt * 16 + c;
+                        if (row < end) {
+                            const float xs = x_scale[row];
+                            const int64_t sbase = (int64_t)e * N + nt * 32;
+                            float gate = tile[r * 32 + c] * xs *
+                                         w_scale[sbase + c];
+                            float up = tile[r * 32 + 16 + c] * xs *
+                                       w_scale[sbase + 16 + c];
+                            gate = fminf(gate, clamp);
+                            up = fmaxf(-clamp, fminf(clamp, up));
+                            const float value =
+                                (gate / (1.0f + expf(-gate))) * up;
+                            out[(int64_t)row * mid_cols + col] =
+                                __float2bfloat16(value);
+                        }
+                    }
+                } else {
+                    for (int idx = lane; idx < 512; idx += blockDim.x) {
+                        const int r = idx / 32;
+                        const int c = idx % 32;
+                        const int row = row0 + r;
+                        const int col = nt * 32 + c;
+                        if (row < end && col < N) {
+                            const float value = tile[idx] * x_scale[row] *
+                                                w_scale[(int64_t)e * N + col];
+                            out[(int64_t)row * N + col] =
+                                __float2bfloat16(value);
+                        }
                     }
                 }
                 hcu_workgroup_barrier();
@@ -478,17 +535,31 @@ extern "C" int hcu_quantize_rows_fp8(const void* x, void* out, void* scale,
     return (int)hipGetLastError();
 }
 
-template <int MT, int STAGES>
+extern "C" int hcu_quantize_routes_fp8(const void* x, void* out, void* scale,
+                                       const void* offsets, int experts,
+                                       int max_routes, int hidden,
+                                       hipStream_t stream) {
+    if (max_routes <= 0) return 0;
+    const int blocks = max_routes < 256 ? max_routes : 256;
+    hcu_quantize_routes_fp8_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
+        (const __hip_bfloat16*)x, (uint8_t*)out, (float*)scale,
+        (const int32_t*)offsets, experts, hidden);
+    return (int)hipGetLastError();
+}
+
+template <int MT, int STAGES, bool FUSE_L1 = false>
 static int hcu_fp8_gemm_launch(const void* x, const void* x_scale,
                                const void* w, const void* w_scale,
                                const void* offsets, void* out,
-                               int experts, int k, int n, hipStream_t stream) {
+                               int experts, int k, int n, float clamp,
+                               hipStream_t stream) {
     if (experts <= 0 || n <= 0) return 0;
     const dim3 grid((n + 31) / 32, experts);
-    hcu_fp8_gemm_kernel<MT, STAGES><<<grid, HCU_MMA_THREADS, 0, stream>>>(
-        (const __hip_fp8_e4m3*)x, (const float*)x_scale,
-        (const __hip_fp8_e4m3*)w, (const float*)w_scale,
-        (const int32_t*)offsets, (__hip_bfloat16*)out, k, n);
+    hcu_fp8_gemm_kernel<MT, STAGES, FUSE_L1>
+        <<<grid, HCU_MMA_THREADS, 0, stream>>>(
+            (const __hip_fp8_e4m3*)x, (const float*)x_scale,
+            (const __hip_fp8_e4m3*)w, (const float*)w_scale,
+            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp);
     return (int)hipGetLastError();
 }
 
@@ -496,7 +567,15 @@ extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
                             const void* w_scale, const void* offsets, void* out,
                             int experts, int k, int n, hipStream_t stream) {
     return hcu_fp8_gemm_launch<4, 2>(x, x_scale, w, w_scale, offsets, out,
-                                     experts, k, n, stream);
+                                     experts, k, n, 0.0f, stream);
+}
+
+extern "C" int hcu_fp8_gemm_l1(const void* x, const void* x_scale, const void* w,
+                               const void* w_scale, const void* offsets, void* out,
+                               int experts, int k, int n, float clamp,
+                               hipStream_t stream) {
+    return hcu_fp8_gemm_launch<1, 2, true>(x, x_scale, w, w_scale, offsets, out,
+                                           experts, k, n, clamp, stream);
 }
 
 extern "C" int hcu_fp8_gemm_small(const void* x, const void* x_scale,
@@ -505,7 +584,7 @@ extern "C" int hcu_fp8_gemm_small(const void* x, const void* x_scale,
                                   int experts, int k, int n,
                                   hipStream_t stream) {
     return hcu_fp8_gemm_launch<1, 2>(x, x_scale, w, w_scale, offsets, out,
-                                     experts, k, n, stream);
+                                     experts, k, n, 0.0f, stream);
 }
 
 extern "C" int hcu_fp8_gemm_grouped(const void* x, const void* x_scale,

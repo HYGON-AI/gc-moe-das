@@ -219,6 +219,18 @@ def untilt_fp8_weight(tiled, rows, k):
     return codes.view(torch.float8_e4m3fn)
 
 
+def _interleave_gate_up_l1(code, scale, intermediate):
+    """Order L1 rows as gate16/up16 pairs for the fused SwiGLU epilogue."""
+    k = code.shape[-1]
+    gate = code[:intermediate].view(intermediate // 16, 16, k)
+    up = code[intermediate:].view(intermediate // 16, 16, k)
+    code = torch.stack((gate, up), dim=1).reshape(2 * intermediate, k)
+    gate_s = scale[:intermediate].view(intermediate // 16, 16)
+    up_s = scale[intermediate:].view(intermediate // 16, 16)
+    scale = torch.stack((gate_s, up_s), dim=1).reshape(2 * intermediate)
+    return code, scale
+
+
 def pack_fp8_weights_from_u4(l1_pair, l2_pair):
     """Requantize INT4 expert weights to tiled E4M3.
 
@@ -246,8 +258,12 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
         scale1 = gate_up.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
         code1 = (gate_up / scale1).clamp(-448.0, 448.0).to(
             torch.float8_e4m3fn).view(torch.uint8)
+        scale1_flat = scale1.squeeze(1)
+        if experts >= 8:
+            code1, scale1_flat = _interleave_gate_up_l1(
+                code1, scale1_flat, intermediate)
         w1_codes[expert].copy_(_tile_fp8_weight(code1, rows, hidden))
-        w1_scales[expert].copy_(scale1.squeeze(1))
+        w1_scales[expert].copy_(scale1_flat)
         down = sign_extend_u4(codes2[expert]).float() * scales2[expert].unsqueeze(1)
         scale2 = down.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
         code2 = (down / scale2).clamp(-448.0, 448.0).to(

@@ -35,7 +35,9 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # Large EP groups have few rows per expert, so a single M tile is enough
     # and the smaller register footprint gives more waves in flight.  Grouped
     # FP8 weights carry FP32 K128 scales and use the per-group accumulator.
-    if l1_weights[1].dim() == 3:
+    grouped = l1_weights[1].dim() == 3
+    fused_l1 = (not grouped and local_experts >= 8)
+    if grouped:
         gemm = lib.hcu_fp8_gemm_grouped
     elif local_experts >= 8:
         gemm = lib.hcu_fp8_gemm_small
@@ -44,24 +46,43 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
-    _check(lib, gemm(
-        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
-        ctypes.c_void_p(l1_weights[0].data_ptr()),
-        ctypes.c_void_p(l1_weights[1].data_ptr()),
-        ctypes.c_void_p(offsets_device.data_ptr()),
-        ctypes.c_void_p(gate_up.data_ptr()),
-        local_experts, hidden, 2 * intermediate, stream), 'l1 gemm')
+    if fused_l1:
+        _check(lib, lib.hcu_fp8_gemm_l1(
+            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+            ctypes.c_void_p(l1_weights[0].data_ptr()),
+            ctypes.c_void_p(l1_weights[1].data_ptr()),
+            ctypes.c_void_p(offsets_device.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            local_experts, hidden, 2 * intermediate,
+            float(activation_clamp), stream), 'l1 fused gemm')
+    else:
+        _check(lib, gemm(
+            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+            ctypes.c_void_p(l1_weights[0].data_ptr()),
+            ctypes.c_void_p(l1_weights[1].data_ptr()),
+            ctypes.c_void_p(offsets_device.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            local_experts, hidden, 2 * intermediate, stream), 'l1 gemm')
 
     act_q = sym_buffer._native_act_q
     act_scale = sym_buffer._native_act_scale
-    _check(lib, lib.hcu_swiglu_fp8(
-        ctypes.c_void_p(gate_up.data_ptr()),
-        ctypes.c_void_p(act_q.data_ptr()),
-        ctypes.c_void_p(act_scale.data_ptr()),
-        ctypes.c_void_p(offsets_device.data_ptr()),
-        local_experts, max_routes, intermediate, float(activation_clamp),
-        stream), 'swiglu')
+    if fused_l1:
+        _check(lib, lib.hcu_quantize_routes_fp8(
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(act_q.data_ptr()),
+            ctypes.c_void_p(act_scale.data_ptr()),
+            ctypes.c_void_p(offsets_device.data_ptr()),
+            local_experts, max_routes, intermediate, stream), 'quantize mid')
+    else:
+        _check(lib, lib.hcu_swiglu_fp8(
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(act_q.data_ptr()),
+            ctypes.c_void_p(act_scale.data_ptr()),
+            ctypes.c_void_p(offsets_device.data_ptr()),
+            local_experts, max_routes, intermediate, float(activation_clamp),
+            stream), 'swiglu')
 
     down = sym_buffer._native_down
     _check(lib, gemm(
