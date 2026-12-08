@@ -37,6 +37,22 @@ __device__ __forceinline__ uint2 hcu_load_stream(
     return value.v;
 }
 
+__global__ void hcu_copy_inputs_kernel(const __hip_bfloat16* x,
+                                       __hip_bfloat16* x_all,
+                                       const int64_t* ids, int32_t* ids_all,
+                                       int tokens, int hidden, int topk) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int x_total = tokens * hidden;
+    for (int i = idx * 8; i < x_total; i += stride * 8) {
+        *reinterpret_cast<uint4*>(x_all + i) =
+            *reinterpret_cast<const uint4*>(x + i);
+    }
+    const int id_total = tokens * topk;
+    for (int i = idx; i < id_total; i += stride)
+        ids_all[i] = (int32_t)ids[i];
+}
+
 __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
                                              uint8_t* out, float* scale,
                                              int rows, int hidden) {
@@ -525,6 +541,16 @@ __global__ void hcu_combine_kernel(const float* contrib, const float* weights,
     for (int k = 0; k < topk; ++k)
         value += contrib[((int64_t)t * topk + k) * hidden + h] * weights[t * topk + k];
     out[idx] = __float2bfloat16(value);
+}
+
+extern "C" int hcu_copy_inputs(const void* x, void* x_all, const void* ids,
+                               void* ids_all, int tokens, int hidden, int topk,
+                               hipStream_t stream) {
+    if (tokens <= 0) return 0;
+    hcu_copy_inputs_kernel<<<256, 256, 0, stream>>>(
+        (const __hip_bfloat16*)x, (__hip_bfloat16*)x_all,
+        (const int64_t*)ids, (int32_t*)ids_all, tokens, hidden, topk);
+    return (int)hipGetLastError();
 }
 
 extern "C" int hcu_quantize_rows_fp8(const void* x, void* out, void* scale,

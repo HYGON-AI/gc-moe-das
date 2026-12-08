@@ -291,9 +291,12 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     max_routes = sym_buffer._native_route_src.numel()
 
     if tokens:
-        state.x_all[:tokens].copy_(sym_buffer.x[:tokens])
-        state.ids_all[:tokens].copy_(
-            sym_buffer.topk_idx[:tokens, :topk].to(torch.int32))
+        _check(lib, lib.hcu_copy_inputs(
+            ctypes.c_void_p(sym_buffer.x.data_ptr()),
+            ctypes.c_void_p(state.x_all.data_ptr()),
+            ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
+            ctypes.c_void_p(state.ids_all.data_ptr()),
+            tokens, hidden, topk, stream), 'copy inputs')
 
     state.epoch += 1
     _check(lib, lib.hcu_publish_wait(

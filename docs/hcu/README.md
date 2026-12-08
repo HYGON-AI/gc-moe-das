@@ -64,7 +64,10 @@ Mirrors the PPU structure with our own kernels:
 
   For multi-expert local groups the L1 epilogue applies SwiGLU and writes a
   BF16 mid matrix; a per-route FP8 quantizer then feeds L2.  This removes the
-  standalone SwiGLU kernel and the 2x gate-up intermediate buffer.  Large EP groups use a 1Mx2N
+  standalone SwiGLU kernel and the 2x gate-up intermediate buffer.  The BF16
+  activations and int64 top-k ids are staged into the uncached IPC buffers by
+  a single vectorized kernel, so the publish path no longer launches a torch
+  cast/copy pair.  Large EP groups use a 1Mx2N
   variant with a smaller register footprint; small EP groups use 4Mx2N.
   Workgroup barriers use `s_waitcnt lgkmcnt(0); s_barrier` rather than
   `__syncthreads`, which also orders global memory on HCU.
@@ -209,8 +212,8 @@ predates W4A8.
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
-| Native FP8+IPC | 8-expert latency | 0.29 / 0.34 / 0.85 / 1.62 ms at 1 / 8 / 32 / 64 tokens |
-| Native FP8+IPC | 384-expert latency | 0.38 / 1.27 / 1.95 / 2.24 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 8-expert latency | 0.28 / 0.32 / 0.84 / 1.61 ms at 1 / 8 / 32 / 64 tokens |
+| Native FP8+IPC | 384-expert latency | 0.38 / 1.26 / 1.94 / 2.23 ms at 1 / 8 / 32 / 64 tokens |
 | Native grouped FP8 K128 | 192-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.8e-3 |
 | Native grouped FP8 K128 | 192-expert latency | 0.52 / 1.51 / 1.65 / 2.41 ms at 1 / 8 / 32 / 64 tokens |
 
@@ -229,7 +232,7 @@ comparison for native per-channel FP8:
 | 192-expert FP8 path | cosine | latency |
 | --- | --- | --- |
 | DeepGEMM W8A8 | 0.99873-0.99874 | 0.196 / 0.507 / 0.510 / 0.650 ms |
-| Native per-channel FP8 | 0.99864-0.99870 | 0.35 / 0.99 / 1.31 / 2.03 ms |
+| Native per-channel FP8 | 0.99864-0.99870 | 0.34 / 0.98 / 1.30 / 2.02 ms |
 | Native grouped FP8 K128 | 0.99862-0.99871 | 0.515 / 1.523 / 1.634 / 2.412 ms |
 
 Aligning the quantization granularity reduces the native gap from about
