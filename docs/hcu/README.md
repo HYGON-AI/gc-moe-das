@@ -63,7 +63,8 @@ Mirrors the PPU structure with our own kernels:
   both 8 and 32 token/rank.  When the average rows per expert reaches four,
   B weights are staged into LDS with 16-byte cooperative loads and a
   double-buffered K64 pipeline; the direct-load kernel remains for sparse
-  rows, where the LDS barriers cost more than they save.
+  rows, where the LDS barriers cost more than they save.  Both the
+  per-channel and grouped K128 kernels use the LDS path.
 
   For multi-expert local groups the L1 epilogue applies SwiGLU and writes a
   BF16 mid matrix; a per-route FP8 quantizer then feeds L2.  This removes the
@@ -218,7 +219,7 @@ predates W4A8.
 | Native FP8+IPC | 8-expert latency | 0.28 / 0.32 / 0.84 / 1.61 ms at 1 / 8 / 32 / 64 tokens |
 | Native FP8+IPC | 384-expert latency | 0.37 / 1.26 / 1.81 / 1.88 ms at 1 / 8 / 32 / 64 tokens |
 | Native grouped FP8 K128 | 192-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.8e-3 |
-| Native grouped FP8 K128 | 192-expert latency | 0.52 / 1.51 / 1.65 / 2.41 ms at 1 / 8 / 32 / 64 tokens |
+| Native grouped FP8 K128 | 192-expert latency | 0.50 / 1.49 / 1.18 / 1.74 ms at 1 / 8 / 32 / 64 tokens |
 
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
 prefetch, an expert-major CTA order and the low-register 1Mx2N variant for
@@ -236,9 +237,9 @@ comparison for native per-channel FP8:
 | --- | --- | --- |
 | DeepGEMM W8A8 | 0.99873-0.99874 | 0.196 / 0.507 / 0.510 / 0.650 ms |
 | Native per-channel FP8 | 0.99864-0.99870 | 0.34 / 0.97 / 1.04 / 1.52 ms |
-| Native grouped FP8 K128 | 0.99862-0.99871 | 0.515 / 1.523 / 1.634 / 2.412 ms |
+| Native grouped FP8 K128 | 0.99862-0.99871 | 0.50 / 1.49 / 1.18 / 1.74 ms |
 
 Aligning the quantization granularity reduces the native gap from about
-2.6-3.7x (grouped K128) to 1.7-2.4x.  The remaining difference is kernel
+2.3-2.9x (grouped K128) to 1.7-2.4x.  The remaining difference is kernel
 fusion and M-tile weight reuse: DeepGEMM runs the W8A8 dispatch, GEMM, SwiGLU,
 quantization and combine in its fused decode-phased kernel.

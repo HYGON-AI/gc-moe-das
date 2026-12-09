@@ -38,12 +38,16 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     grouped = l1_weights[1].dim() == 3
     fused_l1 = (not grouped and local_experts >= 8)
     if grouped:
-        gemm = lib.hcu_fp8_gemm_grouped
+        grouped_lds = (use_lds and (hidden & 127) == 0
+                       and (intermediate & 127) == 0)
+        gemm = (lib.hcu_fp8_gemm_grouped_lds if grouped_lds
+                else lib.hcu_fp8_gemm_grouped)
     elif local_experts >= 8:
         gemm = lib.hcu_fp8_gemm_small
     else:
         gemm = lib.hcu_fp8_gemm
-    use_lds = use_lds and fused_l1 and (hidden & 63) == 0 and (intermediate & 63) == 0
+    use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
+               and (intermediate & 63) == 0)
     l1_gemm = lib.hcu_fp8_gemm_l1_lds if use_lds else lib.hcu_fp8_gemm_l1
     l2_gemm = lib.hcu_fp8_gemm_lds if use_lds else gemm
 
