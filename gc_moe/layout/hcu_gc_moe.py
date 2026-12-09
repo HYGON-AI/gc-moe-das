@@ -274,9 +274,8 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
         raise ValueError('invalid routed weight shapes for the FP8 native backend')
     device = codes1.device
     # Register-direct packing is the native per-channel default.  The
-    # persistent experiment still consumes the legacy LDS tile layout.
-    reg_layout = (os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
-                  and os.environ.get('GC_MOE_HCU_PERSIST') != '1')
+    # persistent kernels consume the same fragment-interleaved layout.
+    reg_layout = os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
     if reg_layout:
         w1_codes = torch.empty(
             (experts, rows // 32, hidden // 32, 4, 16, 2, 8),

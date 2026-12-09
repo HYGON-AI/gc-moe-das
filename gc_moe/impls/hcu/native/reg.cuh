@@ -1,4 +1,4 @@
-// Register-direct FP8 GEMM.
+// Register-direct FP8 GEMM tile body and the plain per-(expert, N32) kernel.
 //
 // Weights use the fragment-interleaved layout produced by
 // ``tile_fp8_weights_reg``: for every (expert, N32 tile, K32 tile) the 1024
@@ -7,24 +7,21 @@
 // global load per lane therefore feeds both MMAs directly from VGPRs; weight
 // bytes never go through LDS.
 template <bool FUSE_L1>
-__global__ void hcu_fp8_gemm_reg_kernel(
+__device__ __forceinline__ void hcu_gemm_reg_tile_body(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
-        const int32_t* offsets, __hip_bfloat16* out,
-        int K, int N, float clamp) {
+        const int32_t* offsets, __hip_bfloat16* out, int e, int nt, int K,
+        int N, float clamp, float* tile) {
     constexpr int STAGES = 2;
-    const int e = blockIdx.y;
-    const int nt = blockIdx.x;  // N32 tile index
-    const int start = offsets[e];
-    const int end = offsets[e + 1];
-    if (start >= end) return;
     const int lane = threadIdx.x;
     const int frag_row = lane & 0xf;
     const int frag_col = (lane >> 4) << 3;
+    const int start = offsets[e];
+    const int end = offsets[e + 1];
+    if (start >= end) return;
     const int mtiles = (end - start + 15) >> 4;
     const int nt32 = N >> 5;
     const int ktiles = K >> 5;
-    __shared__ float tile[16 * 32];
 
     for (int m0 = 0; m0 < mtiles; ++m0) {
         const int row0 = start + (m0 << 4);
@@ -74,7 +71,7 @@ __global__ void hcu_fp8_gemm_reg_kernel(
         hcu_workgroup_barrier();
         if constexpr (FUSE_L1) {
             const int mid_cols = N >> 1;
-            for (int idx = lane; idx < 256; idx += 64) {
+            for (int idx = lane; idx < 256; idx += blockDim.x) {
                 const int r = idx >> 4;
                 const int c = idx & 15;
                 const int row = row0 + r;
@@ -93,7 +90,7 @@ __global__ void hcu_fp8_gemm_reg_kernel(
                 }
             }
         } else {
-            for (int idx = lane; idx < 512; idx += 64) {
+            for (int idx = lane; idx < 512; idx += blockDim.x) {
                 const int r = idx >> 5;
                 const int c = idx & 31;
                 const int row = row0 + r;
@@ -107,6 +104,17 @@ __global__ void hcu_fp8_gemm_reg_kernel(
         }
         hcu_workgroup_barrier();
     }
+}
+
+template <bool FUSE_L1>
+__global__ void hcu_fp8_gemm_reg_kernel(
+        const __hip_fp8_e4m3* x, const float* x_scale,
+        const __hip_fp8_e4m3* w, const float* w_scale,
+        const int32_t* offsets, __hip_bfloat16* out,
+        int K, int N, float clamp) {
+    __shared__ float tile[16 * 32];
+    hcu_gemm_reg_tile_body<FUSE_L1>(x, x_scale, w, w_scale, offsets, out,
+                                    blockIdx.y, blockIdx.x, K, N, clamp, tile);
 }
 
 template <bool FUSE_L1>

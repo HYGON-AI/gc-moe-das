@@ -60,14 +60,21 @@ Mirrors the PPU structure with our own kernels:
   is the fastest native compute path and is enabled by default.
   `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
   B tiles are staged into LDS with 16-byte cooperative loads and a
-  double-buffered K64 pipeline; the persistent experiment
-  (`GC_MOE_HCU_PERSIST=1`) also forces that legacy layout.  The grid uses the
+  double-buffered K64 pipeline.  The persistent experiment now consumes the
+  register-direct layout.  The grid uses the
   N-tile index as `x` and the expert index as `y`, so all N tiles of one
   expert run consecutively and stream that expert's weight matrix
   sequentially; this was materially faster than expert-fastest dispatch at
   both 8 and 32 token/rank.  The grouped K128 kernel keeps the LDS path from
   one row per expert because its FP32 group accumulator raises register
   pressure even when the row count is one.
+
+  `GC_MOE_HCU_PERSIST=1` alone keeps the plain register-direct kernels: after
+  the LDS bottleneck was removed, the persistent scheduler was measured
+  4-16% slower than the hardware CTA scheduler.  The persistent variants
+  (part/static and sparse fastd, sized to CU_count x occupancy) remain
+  available for experiments via `GC_MOE_HCU_PERSIST_KERNEL=1` together with
+  `GC_MOE_HCU_PERSIST=1`.
 
   For multi-expert local groups the L1 epilogue applies SwiGLU and writes a
   BF16 mid matrix; a per-route FP8 quantizer then feeds L2.  This removes the

@@ -50,14 +50,25 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     else:
         gemm = lib.hcu_fp8_gemm
     if not grouped:
-        reg_layout = (os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
-                      and os.environ.get('GC_MOE_HCU_PERSIST') != '1')
+        reg_layout = os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
+        # The persistent scheduler is slower than the hardware CTA scheduler
+        # once B is register-direct.  PERSIST alone keeps the best plain
+        # kernel; forcing the persistent variants requires the explicit
+        # PERSIST_KERNEL switch.
+        persist_kernel = (os.environ.get('GC_MOE_HCU_PERSIST_KERNEL') == '1')
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
-            if fused_l1:
+            if fused_l1 and persist_kernel and fast_lds:
+                l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
+                l2_gemm = lib.hcu_fp8_gemm_lds_reg_static
+            elif fused_l1 and persist_kernel and fast_direct:
+                l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
+                l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
+            elif fused_l1:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg
+                l2_gemm = lib.hcu_fp8_gemm_lds_reg
             else:
                 gemm = lib.hcu_fp8_gemm_lds_reg
-            l2_gemm = lib.hcu_fp8_gemm_lds_reg
+                l2_gemm = lib.hcu_fp8_gemm_lds_reg
         else:
             use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
                        and (intermediate & 63) == 0)

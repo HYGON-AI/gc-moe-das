@@ -95,6 +95,18 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_l1_n128.restype = ctypes.c_int
     library.hcu_fp8_gemm_l1_reg.argtypes = list(library.hcu_fp8_gemm_l1_lds.argtypes)
     library.hcu_fp8_gemm_l1_reg.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_reg_part.argtypes = list(
+        library.hcu_fp8_gemm_l1_lds.argtypes)
+    library.hcu_fp8_gemm_l1_reg_part.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_reg_static.argtypes = list(
+        library.hcu_fp8_gemm_lds.argtypes)
+    library.hcu_fp8_gemm_lds_reg_static.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_reg_fastd.argtypes = list(
+        library.hcu_fp8_gemm_l1_lds.argtypes)
+    library.hcu_fp8_gemm_l1_reg_fastd.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_reg_fastd.argtypes = list(
+        library.hcu_fp8_gemm_lds.argtypes)
+    library.hcu_fp8_gemm_lds_reg_fastd.restype = ctypes.c_int
     library.hcu_fp8_gemm_lds_reg.argtypes = list(library.hcu_fp8_gemm_lds.argtypes)
     library.hcu_fp8_gemm_lds_reg.restype = ctypes.c_int
     library.hcu_fp8_gemm_lds_static.argtypes = list(library.hcu_fp8_gemm_lds.argtypes)
