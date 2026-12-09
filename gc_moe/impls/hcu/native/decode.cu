@@ -818,6 +818,8 @@ extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
                                      experts, k, n, 0.0f, stream);
 }
 
+#include "persist_fast.cuh"
+
 extern "C" int hcu_fp8_gemm_l1(const void* x, const void* x_scale, const void* w,
                                const void* w_scale, const void* offsets, void* out,
                                int experts, int k, int n, float clamp,

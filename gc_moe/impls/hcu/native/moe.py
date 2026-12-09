@@ -24,7 +24,8 @@ def _stream(device):
 
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
-                          offsets, use_lds=False, use_grouped_lds=False):
+                          offsets, use_lds=False, use_grouped_lds=False,
+                          fast_lds=False, fast_direct=False):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -42,14 +43,27 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                        and (intermediate & 127) == 0)
         gemm = (lib.hcu_fp8_gemm_grouped_lds if grouped_lds
                 else lib.hcu_fp8_gemm_grouped)
+        l1_gemm = lib.hcu_fp8_gemm_l1
+        l2_gemm = gemm
     elif local_experts >= 8:
         gemm = lib.hcu_fp8_gemm_small
     else:
         gemm = lib.hcu_fp8_gemm
-    use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
-               and (intermediate & 63) == 0)
-    l1_gemm = lib.hcu_fp8_gemm_l1_lds if use_lds else lib.hcu_fp8_gemm_l1
-    l2_gemm = lib.hcu_fp8_gemm_lds if use_lds else gemm
+    if not grouped:
+        use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
+                   and (intermediate & 63) == 0)
+        if use_lds:
+            l1_gemm = (lib.hcu_fp8_gemm_l1_part if fast_lds
+                       else lib.hcu_fp8_gemm_l1_lds)
+            l2_gemm = (lib.hcu_fp8_gemm_lds_static if fast_lds
+                       else lib.hcu_fp8_gemm_lds)
+        elif (fast_direct and fused_l1 and (hidden & 31) == 0
+              and (intermediate & 31) == 0):
+            l1_gemm = lib.hcu_fp8_gemm_l1_fastd
+            l2_gemm = lib.hcu_fp8_gemm_lds_fastd
+        else:
+            l1_gemm = lib.hcu_fp8_gemm_l1
+            l2_gemm = gemm
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
@@ -347,10 +361,14 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
         max_routes, hidden, stream), 'gather rows')
 
+    routes = tokens * topk
+    persistent = os.environ.get('GC_MOE_HCU_PERSIST') == '1'
     down = _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
-        use_lds=tokens * topk >= local_experts * 4,
-        use_grouped_lds=tokens * topk >= local_experts)
+        use_lds=routes >= local_experts * 4,
+        use_grouped_lds=routes >= local_experts,
+        fast_lds=persistent and routes < local_experts * 12,
+        fast_direct=persistent and routes >= local_experts)
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),
