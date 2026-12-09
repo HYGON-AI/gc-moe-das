@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <cstdio>
 template <bool FUSE_L1>
 __device__ __forceinline__ void hcu_gemm_tile_body(
         const __hip_fp8_e4m3* x, const float* x_scale,
@@ -285,11 +286,33 @@ __global__ void hcu_fp8_gemm_fastd_kernel(
     }
 }
 
+static int hcu_occupancy_parts(const void* kernel, int ntiles) {
+    int blocks = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, kernel, HCU_MMA_THREADS, 0) != hipSuccess || blocks < 1) {
+        blocks = 8;
+    }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) != hipSuccess ||
+        prop.multiProcessorCount < 1) {
+        return 8;
+    }
+    const int total = blocks * prop.multiProcessorCount;
+    int parts = total / ntiles;
+    if (parts < 1) parts = 1;
+    if (getenv("HCU_PERSIST_DEBUG")) {
+        std::printf("[persist] blocks/CU=%d CUs=%d total=%d ntiles=%d parts=%d\n",
+                    blocks, prop.multiProcessorCount, total, ntiles, parts);
+    }
+    return parts;
+}
+
 static int* g_fast_counters = nullptr;
 static int g_fast_counter_cap = 0;
 static int g_part_p = -1;
 static int g_static_p = -1;
-static int g_fastd_p = -1;
+static int g_fastd_p_l1 = -1;
+static int g_fastd_p_l2 = -1;
 
 static void hcu_fast_counters_ensure(int ntiles) {
     if (ntiles > g_fast_counter_cap) {
@@ -311,7 +334,10 @@ static int hcu_fp8_gemm_part_launch(const void* x, const void* x_scale,
     hipMemsetAsync(g_fast_counters, 0, sizeof(int) * ntiles, stream);
     if (g_part_p < 0) {
         const char* s = getenv("HCU_PART_P");
-        g_part_p = s ? atoi(s) : 8;
+        g_part_p = s ? atoi(s)
+                     : hcu_occupancy_parts(
+                           (const void*)hcu_fp8_gemm_part_kernel<FUSE_L1>,
+                           ntiles);
         if (g_part_p < 1) g_part_p = 1;
     }
     const dim3 grid(ntiles, g_part_p);
@@ -339,12 +365,15 @@ static int hcu_fp8_gemm_static_launch(const void* x, const void* x_scale,
                                       int experts, int k, int n, float clamp,
                                       hipStream_t stream) {
     if (experts <= 0 || n <= 0 || (k & 63) || (n & 31)) return 0;
+    const int ntiles = n >> 5;
     if (g_static_p < 0) {
         const char* s = getenv("HCU_STATIC_P");
-        g_static_p = s ? atoi(s) : 8;
+        g_static_p = s ? atoi(s)
+                       : hcu_occupancy_parts(
+                             (const void*)hcu_fp8_gemm_static_kernel<FUSE_L1>,
+                             ntiles);
         if (g_static_p < 1) g_static_p = 1;
     }
-    const int ntiles = n >> 5;
     const dim3 grid(ntiles, g_static_p);
     hcu_fp8_gemm_static_kernel<FUSE_L1>
         <<<grid, HCU_MMA_THREADS, 0, stream>>>(
@@ -374,12 +403,16 @@ static int hcu_fp8_gemm_fastd_launch(const void* x, const void* x_scale,
     const int ntiles = n >> 5;
     hcu_fast_counters_ensure(ntiles);
     hipMemsetAsync(g_fast_counters, 0, sizeof(int) * ntiles, stream);
-    if (g_fastd_p < 0) {
+    int& fastd_p = FUSE_L1 ? g_fastd_p_l1 : g_fastd_p_l2;
+    if (fastd_p < 0) {
         const char* s = getenv("HCU_FASTD_P");
-        g_fastd_p = s ? atoi(s) : 8;
-        if (g_fastd_p < 1) g_fastd_p = 1;
+        fastd_p = s ? atoi(s)
+                    : hcu_occupancy_parts(
+                          (const void*)hcu_fp8_gemm_fastd_kernel<FUSE_L1>,
+                          ntiles);
+        if (fastd_p < 1) fastd_p = 1;
     }
-    const dim3 grid(ntiles, g_fastd_p);
+    const dim3 grid(ntiles, fastd_p);
     hcu_fp8_gemm_fastd_kernel<FUSE_L1>
         <<<grid, HCU_MMA_THREADS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
