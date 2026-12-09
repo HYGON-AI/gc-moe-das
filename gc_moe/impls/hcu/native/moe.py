@@ -64,6 +64,11 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         else:
             l1_gemm = lib.hcu_fp8_gemm_l1
             l2_gemm = gemm
+        w1_tile = os.environ.get('GC_MOE_HCU_W1_TILE')
+        if fused_l1 and w1_tile == '64':
+            l1_gemm = lib.hcu_fp8_gemm_l1_n64
+        elif fused_l1 and w1_tile == '128':
+            l1_gemm = lib.hcu_fp8_gemm_l1_n128
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
