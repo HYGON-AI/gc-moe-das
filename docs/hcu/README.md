@@ -66,8 +66,12 @@ Mirrors the PPU structure with our own kernels:
   blocks per CTA.  Both blocks keep the 16-byte lane layout, so every load
   is a fully coalesced 1 KB stream; the CTA halves A traffic and the CTA
   count while issuing eight independent MMA chains per warp.  It reads the
-  same packed weights as N32 and is the default; `GC_MOE_HCU_NTILE=32`
-  restores the N32 kernel.
+  same packed weights as N32 and is the default.  When experts average at
+  least 12 routed rows, L1 switches to N96: three adjacent N32 blocks per
+  CTA, six N16 tiles, published through LDS in two phases (12 KB) so five
+  CTAs stay resident per CU.  L2 remains N64 because the hidden size is not
+  a multiple of 96.  `GC_MOE_HCU_NTILE=96` forces N96, `=64` disables it,
+  and `=32` restores the N32 kernel.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a
   16x16x128 warp tile with eight independent du_mma instructions (four K

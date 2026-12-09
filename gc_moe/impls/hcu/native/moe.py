@@ -25,7 +25,8 @@ def _stream(device):
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
-                          fast_lds=False, fast_direct=False, sk_warps=0):
+                          fast_lds=False, fast_direct=False, sk_warps=0,
+                          n96=False):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -58,8 +59,15 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         persist_kernel = (os.environ.get('GC_MOE_HCU_PERSIST_KERNEL') == '1')
         # N64 covers two consecutive N32 blocks; it reads the same packed
         # weights and needs N % 64 == 0 and K % 256 == 0 for both GEMMs.
-        n64x = (os.environ.get('GC_MOE_HCU_NTILE', '64') != '32'
-                and (hidden & 255) == 0 and (intermediate & 255) == 0)
+        ntile_env = os.environ.get('GC_MOE_HCU_NTILE', 'auto')
+        n64x = (ntile_env != '32' and (hidden & 255) == 0
+                and (intermediate & 255) == 0)
+        # N96 covers three adjacent N32 blocks.  Only L1 (2 * intermediate)
+        # is divisible by 96 for these shapes, and the kernel wins only once
+        # experts average at least 12 routed rows; below that N64 is better.
+        n96x = (ntile_env in ('auto', '96') and fused_l1 and sk_warps
+                and (n96 or ntile_env == '96')
+                and (intermediate % 48) == 0 and (hidden & 255) == 0)
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
             if fused_l1 and persist_kernel and fast_lds:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
@@ -67,6 +75,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             elif fused_l1 and persist_kernel and fast_direct:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
+            elif fused_l1 and sk_warps and n96x:
+                l1_gemm = lib.hcu_fp8_gemm_l1_n96
+                l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
+                           else lib.hcu_fp8_gemm_lds_sk4k4)
             elif fused_l1 and sk_warps and n64x:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n64x
                 l2_gemm = lib.hcu_fp8_gemm_lds_n64x
@@ -163,8 +175,9 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
         rows_total, sym_buffer.hidden, stream), 'quantize x')
-    return _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights,
-                                 activation_clamp, offsets)
+    return _run_experts_from_fp8(
+        sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
+        n96=rows_total >= sym_buffer.layout.local_experts * 12)
 
 
 def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
@@ -404,7 +417,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         use_grouped_lds=routes >= local_experts,
         fast_lds=persistent and routes < local_experts * 12,
         fast_direct=persistent and routes >= local_experts,
-        sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4))
+        sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
+        n96=(routes >= local_experts * 12))
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),
