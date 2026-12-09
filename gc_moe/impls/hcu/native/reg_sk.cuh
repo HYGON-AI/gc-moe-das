@@ -1,19 +1,20 @@
-// Split-K register-direct FP8 GEMM.
+// Split-K plus four independent K32 MMA chains per warp.
 //
-// WARPS warps in one CTA compute the same (expert, N32, M16) tile over
-// disjoint K slices.  Each warp writes its FP32 accumulator tile to shared
-// memory; after a CTA barrier the warps cooperatively reduce the slices and
-// apply the scale/SwiGLU epilogue.  Weight bytes still go from VMEM to VGPRs;
-// LDS is only used for the partial accumulator tiles and the reduction.
-template <bool FUSE_L1, int WARPS, int STAGES>
+// WARPS warps split the expert's K range; inside each warp four consecutive
+// K32 slices use separate accumulator fragments, so eight du_mma instructions
+// (4 K slices x 2 N16) have no accumulator dependency.  The four partial
+// accumulators are reduced in registers, then the warps reduce their partial
+// 16x32 tiles through LDS before the scale/SwiGLU epilogue.
+template <bool FUSE_L1, int WARPS>
 __global__ __launch_bounds__(64 * WARPS)
-void hcu_fp8_gemm_reg_sk_kernel(
+void hcu_fp8_gemm_reg_sk_k4_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
         int K, int N, float clamp) {
+    constexpr int KPAR = 4;
     const int e = blockIdx.y;
-    const int tn = blockIdx.x;  // N32 tile
+    const int tn = blockIdx.x;
     const int warp = threadIdx.x >> 6;
     const int lane = threadIdx.x & 63;
     const int start = offsets[e];
@@ -27,55 +28,65 @@ void hcu_fp8_gemm_reg_sk_kernel(
     const int k_per = (ktiles + WARPS - 1) / WARPS;
     const int k0 = warp * k_per;
     const int k1 = (k0 + k_per < ktiles) ? (k0 + k_per) : ktiles;
+    const int count = k1 - k0;
     __shared__ float partial[WARPS][16 * 32];
 
     for (int m0 = 0; m0 < mtiles; ++m0) {
         const int row0 = start + (m0 << 4);
-        DUFragment<accumulator, 16, 16, 32, float> acc[2]{};
-        uint4 b[STAGES];
-        uint2 a[STAGES];
+        DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][2]{};
 
-        auto load_chunk = [&](int kt, uint4& bv, uint2& av) {
-            int row = row0 + frag_row;
-            if (row >= end) row = end - 1;
-            av = *reinterpret_cast<const uint2*>(
-                x + (int64_t)row * K + kt * 32 + frag_col);
-            const int64_t base =
-                ((((int64_t)e * nt32 + tn) * ktiles + kt) * 64 + lane) * 16;
-            bv = *reinterpret_cast<const uint4*>(w + base);
-        };
-
-        const int count = k1 - k0;
+        for (int i = 0; i < count; i += KPAR) {
+            uint4 b[KPAR];
+            uint2 a[KPAR];
 #pragma unroll
-        for (int s = 0; s < STAGES - 1; ++s) {
-            if (s < count) load_chunk(k0 + s, b[s], a[s]);
+            for (int j = 0; j < KPAR; ++j) {
+                if (i + j < count) {
+                    int row = row0 + frag_row;
+                    if (row >= end) row = end - 1;
+                    const int kt = k0 + i + j;
+                    a[j] = *reinterpret_cast<const uint2*>(
+                        x + (int64_t)row * K + kt * 32 + frag_col);
+                    const int64_t base =
+                        ((((int64_t)e * nt32 + tn) * ktiles + kt) * 64 +
+                         lane) * 16;
+                    b[j] = *reinterpret_cast<const uint4*>(w + base);
+                } else {
+                    a[j] = make_uint2(0, 0);
+                    b[j] = make_uint4(0, 0, 0, 0);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                const uint4 bv = b[j];
+                const uint2 bf[2] = {make_uint2(bv.x, bv.y),
+                                     make_uint2(bv.z, bv.w)};
+                DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3,
+                           row_major> af;
+                *reinterpret_cast<uint2*>(af.x) = a[j];
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3,
+                               col_major> bfr;
+                    *reinterpret_cast<uint2*>(bfr.x) = bf[n];
+                    const auto old = acc[j][n];
+                    du_mma_sync(acc[j][n], af, bfr, old);
+                }
+            }
         }
-        for (int i = 0; i < count; ++i) {
-            const int kt = k0 + i;
-            const int next = i + STAGES - 1;
-            if (next < count) load_chunk(k0 + next, b[STAGES - 1], a[STAGES - 1]);
 
-            const uint4 bv = b[0];
-            const uint2 bf[2] = {make_uint2(bv.x, bv.y),
-                                 make_uint2(bv.z, bv.w)};
-            DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3, row_major> af;
-            *reinterpret_cast<uint2*>(af.x) = a[0];
+#pragma unroll
+        for (int j = 1; j < KPAR; ++j) {
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
-                DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3, col_major> bfr;
-                *reinterpret_cast<uint2*>(bfr.x) = bf[n];
-                const auto old = acc[n];
-                du_mma_sync(acc[n], af, bfr, old);
-            }
 #pragma unroll
-            for (int s = 0; s < STAGES - 1; ++s) {
-                b[s] = b[s + 1];
-                a[s] = a[s + 1];
+                for (int q = 0; q < 4; ++q)
+                    acc[0][n].x[q] += acc[j][n].x[q];
             }
         }
 
-        du_store_matrix_sync(partial[warp], acc[0], 32, mem_row_major);
-        du_store_matrix_sync(partial[warp] + 16, acc[1], 32, mem_row_major);
+        du_store_matrix_sync(partial[warp], acc[0][0], 32, mem_row_major);
+        du_store_matrix_sync(partial[warp] + 16, acc[0][1], 32,
+                             mem_row_major);
         hcu_workgroup_barrier();
 
         if constexpr (FUSE_L1) {
@@ -125,14 +136,14 @@ void hcu_fp8_gemm_reg_sk_kernel(
     }
 }
 
-template <bool FUSE_L1, int WARPS, int STAGES>
-static int hcu_fp8_gemm_reg_sk_launch(
+template <bool FUSE_L1, int WARPS>
+static int hcu_fp8_gemm_reg_sk_k4_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
         hipStream_t stream) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 31)) return 0;
     const dim3 grid(n / 32, experts);
-    hcu_fp8_gemm_reg_sk_kernel<FUSE_L1, WARPS, STAGES>
+    hcu_fp8_gemm_reg_sk_k4_kernel<FUSE_L1, WARPS>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
@@ -140,21 +151,20 @@ static int hcu_fp8_gemm_reg_sk_launch(
     return (int)hipGetLastError();
 }
 
-#define HCU_REG_SK_WRAP(NAME, WARPS, STAGES)                                  \
+#define HCU_REG_SK_K4_WRAP(NAME, WARPS)                                       \
     extern "C" int hcu_fp8_gemm_l1_##NAME(                                    \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n, float clamp,     \
             hipStream_t stream) {                                             \
-        return hcu_fp8_gemm_reg_sk_launch<true, WARPS, STAGES>(               \
+        return hcu_fp8_gemm_reg_sk_k4_launch<true, WARPS>(                    \
             x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
     }                                                                         \
     extern "C" int hcu_fp8_gemm_lds_##NAME(                                   \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n,                  \
             hipStream_t stream) {                                             \
-        return hcu_fp8_gemm_reg_sk_launch<false, WARPS, STAGES>(              \
+        return hcu_fp8_gemm_reg_sk_k4_launch<false, WARPS>(                   \
             x, xs, w, ws, off, out, e, k, n, 0.0f, stream);                   \
     }
 
-HCU_REG_SK_WRAP(sk4s2, 4, 2)
-HCU_REG_SK_WRAP(sk8s2, 8, 2)
+HCU_REG_SK_K4_WRAP(sk4k4, 4)

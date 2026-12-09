@@ -63,12 +63,9 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             elif fused_l1 and persist_kernel and fast_direct:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
-            elif fused_l1 and sk_warps == 8:
-                l1_gemm = lib.hcu_fp8_gemm_l1_sk8s2
-                l2_gemm = lib.hcu_fp8_gemm_lds_sk8s2
-            elif fused_l1 and sk_warps == 4:
-                l1_gemm = lib.hcu_fp8_gemm_l1_sk4s2
-                l2_gemm = lib.hcu_fp8_gemm_lds_sk4s2
+            elif fused_l1 and sk_warps:
+                l1_gemm = lib.hcu_fp8_gemm_l1_sk4k4
+                l2_gemm = lib.hcu_fp8_gemm_lds_sk4k4
             elif fused_l1:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg
@@ -400,8 +397,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         use_grouped_lds=routes >= local_experts,
         fast_lds=persistent and routes < local_experts * 12,
         fast_direct=persistent and routes >= local_experts,
-        sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0'
-                  else (8 if routes >= local_experts * 8 else 4)))
+        sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4))
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),
