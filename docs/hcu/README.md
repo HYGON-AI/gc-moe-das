@@ -58,6 +58,11 @@ Mirrors the PPU structure with our own kernels:
   vector load feeds both MMAs directly from VGPRs.  Weight bytes never enter
   LDS on the default path; LDS only holds the 16x32 FP32 output tile.  This
   is the fastest native compute path and is enabled by default.
+  The per-channel GEMM also splits K across 4 or 8 warps: each warp streams
+  its K slice into registers, writes the FP32 16x32 partial tile to LDS, and
+  the CTA reduces the partials before the scale/SwiGLU epilogue.  Four warps
+  are used below `routes >= 8 * local_experts`, eight at or above it.
+  `GC_MOE_HCU_SPLIT_K=0` restores the single-warp GEMM.
   `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
   B tiles are staged into LDS with 16-byte cooperative loads and a
   double-buffered K64 pipeline.  The persistent experiment now consumes the

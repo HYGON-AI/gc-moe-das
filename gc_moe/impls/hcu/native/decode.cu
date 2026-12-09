@@ -819,6 +819,7 @@ extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
 }
 
 #include "reg.cuh"
+#include "reg_sk.cuh"
 #include "persist_fast.cuh"
 #include "persist_reg.cuh"
 #include "w1_nt.cuh"
