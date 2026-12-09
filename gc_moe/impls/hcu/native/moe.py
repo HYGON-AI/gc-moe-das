@@ -56,6 +56,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         # kernel; forcing the persistent variants requires the explicit
         # PERSIST_KERNEL switch.
         persist_kernel = (os.environ.get('GC_MOE_HCU_PERSIST_KERNEL') == '1')
+        # N64 covers two consecutive N32 blocks; it reads the same packed
+        # weights and needs N % 64 == 0 and K % 256 == 0 for both GEMMs.
+        n64x = (os.environ.get('GC_MOE_HCU_NTILE', '64') != '32'
+                and (hidden & 255) == 0 and (intermediate & 255) == 0)
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
             if fused_l1 and persist_kernel and fast_lds:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
@@ -63,6 +67,9 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             elif fused_l1 and persist_kernel and fast_direct:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
+            elif fused_l1 and sk_warps and n64x:
+                l1_gemm = lib.hcu_fp8_gemm_l1_n64x
+                l2_gemm = lib.hcu_fp8_gemm_lds_n64x
             elif fused_l1 and sk_warps:
                 l1_gemm = lib.hcu_fp8_gemm_l1_sk4k4
                 l2_gemm = lib.hcu_fp8_gemm_lds_sk4k4

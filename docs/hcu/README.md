@@ -62,6 +62,12 @@ Mirrors the PPU structure with our own kernels:
   each N16 accumulator holds eight gate columns and the matching eight up
   columns, and the SwiGLU epilogue pairs column c with c+8 inside the same
   tile.  The legacy 16/16 interleave is kept for `GC_MOE_HCU_REG_LAYOUT=0`.
+  For large token counts the N64 kernel covers two consecutive N32 weight
+  blocks per CTA.  Both blocks keep the 16-byte lane layout, so every load
+  is a fully coalesced 1 KB stream; the CTA halves A traffic and the CTA
+  count while issuing eight independent MMA chains per warp.  It reads the
+  same packed weights as N32 and is the default; `GC_MOE_HCU_NTILE=32`
+  restores the N32 kernel.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a
   16x16x128 warp tile with eight independent du_mma instructions (four K

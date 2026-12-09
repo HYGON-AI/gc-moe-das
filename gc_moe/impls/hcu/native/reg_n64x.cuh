@@ -1,0 +1,180 @@
+// N64 register-direct FP8 GEMM on the pair-adjacent N32 packing.
+//
+// A CTA covers two consecutive N32 weight blocks (64 output columns).  The
+// blocks are adjacent in the expert buffer and each keeps the
+// [K32][lane 64][2 x N16][8B] order, so a warp reads it as a fully
+// coalesced 1 KB 16-byte-vector stream; KPAR walks that block's K range
+// contiguously.  The two streams of a CTA are the two adjacent blocks.
+//
+// Compared with the N32 kernel this halves A traffic and the CTA count
+// while keeping 8 independent du_mma chains per warp (4 N16 tiles x KPAR2).
+template <bool FUSE_L1, int WARPS, int KPAR>
+__global__ __launch_bounds__(64 * WARPS)
+void hcu_fp8_gemm_reg_n64x_kernel(
+        const __hip_fp8_e4m3* x, const float* x_scale,
+        const __hip_fp8_e4m3* w, const float* w_scale,
+        const int32_t* offsets, __hip_bfloat16* out,
+        int K, int N, float clamp) {
+    const int e = blockIdx.y;
+    const int g = blockIdx.x;
+    const int warp = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int start = offsets[e];
+    const int end = offsets[e + 1];
+    if (start >= end) return;
+    const int frag_row = lane & 0xf;
+    const int frag_col = (lane >> 4) << 3;
+    const int mtiles = (end - start + 15) >> 4;
+    const int nt32 = N >> 5;
+    const int ktiles = K >> 5;
+    const int k_per = ktiles / WARPS;
+    const int k0 = warp * k_per;
+    __shared__ float partial[WARPS][16 * 64];
+
+    for (int m0 = 0; m0 < mtiles; ++m0) {
+        const int row0 = start + (m0 << 4);
+        DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][4]{};
+
+        for (int i = 0; i < k_per; i += KPAR) {
+            uint4 b[KPAR][2];
+            uint2 a[KPAR];
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                int row = row0 + frag_row;
+                if (row >= end) row = end - 1;
+                const int kt = k0 + i + j;
+                a[j] = *reinterpret_cast<const uint2*>(
+                    x + (int64_t)row * K + kt * 32 + frag_col);
+                const int64_t base0 =
+                    ((((int64_t)e * nt32 + (g << 1)) * ktiles + kt) * 64 +
+                     lane) * 16;
+                const int64_t base1 =
+                    ((((int64_t)e * nt32 + ((g << 1) | 1)) * ktiles + kt) *
+                     64 + lane) * 16;
+                b[j][0] = *reinterpret_cast<const uint4*>(w + base0);
+                b[j][1] = *reinterpret_cast<const uint4*>(w + base1);
+            }
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3,
+                           row_major> af;
+                *reinterpret_cast<uint2*>(af.x) = a[j];
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const uint4 bv = b[j][s];
+                    const uint2 bf[2] = {make_uint2(bv.x, bv.y),
+                                         make_uint2(bv.z, bv.w)};
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3,
+                                   col_major> bfr;
+                        *reinterpret_cast<uint2*>(bfr.x) = bf[t];
+                        const int tile = s * 2 + t;
+                        const auto old = acc[j][tile];
+                        du_mma_sync(acc[j][tile], af, bfr, old);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int j = 1; j < KPAR; ++j) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    acc[0][t].x[q] += acc[j][t].x[q];
+            }
+        }
+
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            du_store_matrix_sync(partial[warp] + t * 16, acc[0][t], 64,
+                                 mem_row_major);
+        }
+        hcu_workgroup_barrier();
+
+        if constexpr (FUSE_L1) {
+            const int mid_cols = N >> 1;
+            for (int idx = warp * 64 + lane; idx < 16 * 32;
+                 idx += 64 * WARPS) {
+                const int r = idx >> 5;
+                const int o = idx & 31;
+                const int tile = o >> 3;
+                const int cc = o & 7;
+                const int row = row0 + r;
+                if (row < end) {
+                    float gate = 0.0f;
+                    float up = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < WARPS; ++w) {
+                        gate += partial[w][r * 64 + tile * 16 + cc];
+                        up += partial[w][r * 64 + tile * 16 + 8 + cc];
+                    }
+                    const float xs = x_scale[row];
+                    const int64_t sbase =
+                        (int64_t)e * N + g * 64 + tile * 16;
+                    gate *= xs * w_scale[sbase + cc];
+                    up *= xs * w_scale[sbase + 8 + cc];
+                    gate = fminf(gate, clamp);
+                    up = fmaxf(-clamp, fminf(clamp, up));
+                    const float value = (gate / (1.0f + expf(-gate))) * up;
+                    out[(int64_t)row * mid_cols + g * 32 + o] =
+                        __float2bfloat16(value);
+                }
+            }
+        } else {
+            for (int idx = warp * 64 + lane; idx < 16 * 64;
+                 idx += 64 * WARPS) {
+                const int r = idx >> 6;
+                const int c = idx & 63;
+                const int row = row0 + r;
+                if (row < end) {
+                    float value = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < WARPS; ++w)
+                        value += partial[w][r * 64 + c];
+                    const int col = g * 64 + c;
+                    value *= x_scale[row] *
+                             w_scale[(int64_t)e * N + col];
+                    out[(int64_t)row * N + col] = __float2bfloat16(value);
+                }
+            }
+        }
+        hcu_workgroup_barrier();
+    }
+}
+
+template <bool FUSE_L1, int WARPS, int KPAR>
+static int hcu_fp8_gemm_reg_n64x_launch(
+        const void* x, const void* x_scale, const void* w, const void* w_scale,
+        const void* offsets, void* out, int experts, int k, int n, float clamp,
+        hipStream_t stream) {
+    if (experts <= 0 || n <= 0 || (k & 31) || (n & 63)) return 2;
+    if (((k >> 5) % (WARPS * KPAR)) != 0) return 2;
+    const dim3 grid(n / 64, experts);
+    hcu_fp8_gemm_reg_n64x_kernel<FUSE_L1, WARPS, KPAR>
+        <<<grid, 64 * WARPS, 0, stream>>>(
+            (const __hip_fp8_e4m3*)x, (const float*)x_scale,
+            (const __hip_fp8_e4m3*)w, (const float*)w_scale,
+            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp);
+    return (int)hipGetLastError();
+}
+
+#define HCU_REG_N64_WRAP(NAME, WARPS, KPAR)                                   \
+    extern "C" int hcu_fp8_gemm_l1_##NAME(                                    \
+            const void* x, const void* xs, const void* w, const void* ws,     \
+            const void* off, void* out, int e, int k, int n, float clamp,     \
+            hipStream_t stream) {                                             \
+        return hcu_fp8_gemm_reg_n64x_launch<true, WARPS, KPAR>(                \
+            x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
+    }                                                                         \
+    extern "C" int hcu_fp8_gemm_lds_##NAME(                                   \
+            const void* x, const void* xs, const void* w, const void* ws,     \
+            const void* off, void* out, int e, int k, int n,                  \
+            hipStream_t stream) {                                             \
+        return hcu_fp8_gemm_reg_n64x_launch<false, WARPS, KPAR>(               \
+            x, xs, w, ws, off, out, e, k, n, 0.0f, stream);                   \
+    }
+
+HCU_REG_N64_WRAP(n64x, 4, 2)
