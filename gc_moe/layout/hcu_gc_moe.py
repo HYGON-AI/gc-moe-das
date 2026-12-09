@@ -247,6 +247,23 @@ def untilt_fp8_weight(tiled, rows, k):
     return codes.view(torch.float8_e4m3fn)
 
 
+def _interleave_gate_up_l1_8(code, scale, intermediate):
+    """Order L1 rows as gate8/up8 pairs for the register-direct epilogue.
+
+    Each N16 accumulator then contains 8 gate columns followed by the 8
+    matching up columns; the SwiGLU epilogue pairs c with c+8 inside the
+    same 16-column tile instead of pairing two different N16 tiles.
+    """
+    k = code.shape[-1]
+    gate = code[:intermediate].view(intermediate // 8, 8, k)
+    up = code[intermediate:].view(intermediate // 8, 8, k)
+    code = torch.stack((gate, up), dim=1).reshape(2 * intermediate, k)
+    gate_s = scale[:intermediate].view(intermediate // 8, 8)
+    up_s = scale[intermediate:].view(intermediate // 8, 8)
+    scale = torch.stack((gate_s, up_s), dim=1).reshape(2 * intermediate)
+    return code, scale
+
+
 def _interleave_gate_up_l1(code, scale, intermediate):
     """Order L1 rows as gate16/up16 pairs for the fused SwiGLU epilogue."""
     k = code.shape[-1]
@@ -299,8 +316,12 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
             torch.float8_e4m3fn).view(torch.uint8)
         scale1_flat = scale1.squeeze(1)
         if experts >= 8:
-            code1, scale1_flat = _interleave_gate_up_l1(
-                code1, scale1_flat, intermediate)
+            if reg_layout:
+                code1, scale1_flat = _interleave_gate_up_l1_8(
+                    code1, scale1_flat, intermediate)
+            else:
+                code1, scale1_flat = _interleave_gate_up_l1(
+                    code1, scale1_flat, intermediate)
         if reg_layout:
             w1_codes[expert].copy_(_tile_fp8_weight_reg(code1, rows, hidden))
         else:

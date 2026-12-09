@@ -77,11 +77,16 @@ __device__ __forceinline__ void hcu_gemm_reg_tile_body(
                 const int row = row0 + r;
                 const int col = nt * 16 + c;
                 if (row < end) {
+                    const int tile_idx = c >> 3;
+                    const int cc = c & 7;
+                    const int base_col = tile_idx * 16;
                     const float xs = x_scale[row];
-                    const int64_t sbase = (int64_t)e * N + nt * 32;
-                    float gate = tile[r * 32 + c] * xs * w_scale[sbase + c];
-                    float up = tile[r * 32 + 16 + c] * xs *
-                               w_scale[sbase + 16 + c];
+                    const int64_t sbase = (int64_t)e * N + nt * 32 +
+                                          base_col;
+                    float gate = tile[r * 32 + base_col + cc] * xs *
+                                 w_scale[sbase + cc];
+                    float up = tile[r * 32 + base_col + 8 + cc] * xs *
+                               w_scale[sbase + 8 + cc];
                     gate = fminf(gate, clamp);
                     up = fmaxf(-clamp, fminf(clamp, up));
                     const float value = (gate / (1.0f + expf(-gate))) * up;

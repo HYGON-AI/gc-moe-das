@@ -98,17 +98,21 @@ void hcu_fp8_gemm_reg_sk_k4_kernel(
                 const int row = row0 + r;
                 const int col = tn * 16 + c;
                 if (row < end) {
+                    const int tile_idx = c >> 3;
+                    const int cc = c & 7;
+                    const int base_col = tile_idx * 16;
                     float gate = 0.0f;
                     float up = 0.0f;
 #pragma unroll
                     for (int w = 0; w < WARPS; ++w) {
-                        gate += partial[w][r * 32 + c];
-                        up += partial[w][r * 32 + 16 + c];
+                        gate += partial[w][r * 32 + base_col + cc];
+                        up += partial[w][r * 32 + base_col + 8 + cc];
                     }
                     const float xs = x_scale[row];
-                    const int64_t sbase = (int64_t)e * N + tn * 32;
-                    gate *= xs * w_scale[sbase + c];
-                    up *= xs * w_scale[sbase + 16 + c];
+                    const int64_t sbase = (int64_t)e * N + tn * 32 +
+                                          base_col;
+                    gate *= xs * w_scale[sbase + cc];
+                    up *= xs * w_scale[sbase + 8 + cc];
                     gate = fminf(gate, clamp);
                     up = fmaxf(-clamp, fminf(clamp, up));
                     const float value = (gate / (1.0f + expf(-gate))) * up;

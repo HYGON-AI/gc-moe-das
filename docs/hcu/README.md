@@ -58,6 +58,10 @@ Mirrors the PPU structure with our own kernels:
   vector load feeds both MMAs directly from VGPRs.  Weight bytes never enter
   LDS on the default path; LDS only holds the 16x32 FP32 output tile.  This
   is the fastest native compute path and is enabled by default.
+  For the fused L1 path the gate/up rows are interleaved in groups of eight:
+  each N16 accumulator holds eight gate columns and the matching eight up
+  columns, and the SwiGLU epilogue pairs column c with c+8 inside the same
+  tile.  The legacy 16/16 interleave is kept for `GC_MOE_HCU_REG_LAYOUT=0`.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a
   16x16x128 warp tile with eight independent du_mma instructions (four K
