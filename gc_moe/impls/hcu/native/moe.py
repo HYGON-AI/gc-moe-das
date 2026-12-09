@@ -24,7 +24,7 @@ def _stream(device):
 
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
-                          offsets, use_lds=False):
+                          offsets, use_lds=False, use_grouped_lds=False):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -38,7 +38,7 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     grouped = l1_weights[1].dim() == 3
     fused_l1 = (not grouped and local_experts >= 8)
     if grouped:
-        grouped_lds = (use_lds and (hidden & 127) == 0
+        grouped_lds = (use_grouped_lds and (hidden & 127) == 0
                        and (intermediate & 127) == 0)
         gemm = (lib.hcu_fp8_gemm_grouped_lds if grouped_lds
                 else lib.hcu_fp8_gemm_grouped)
@@ -349,7 +349,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
 
     down = _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
-        use_lds=tokens * topk >= local_experts * 4)
+        use_lds=tokens * topk >= local_experts * 4,
+        use_grouped_lds=tokens * topk >= local_experts)
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),
