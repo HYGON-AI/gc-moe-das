@@ -52,20 +52,22 @@ Mirrors the PPU structure with our own kernels:
 
 - `decode.cu`: per-token FP8 row quantization, grouped FP8 MMA GEMM using the
   DTK `du_mma` 16x16x32 builtins, SwiGLU + FP8 quantization, weighted combine.
-  Routed weights are packed into contiguous 16x32 K-major tiles, so a block
-  streams 512-byte B tiles instead of 32-byte segments strided by `K`.  The
-  GEMM loads 8-byte A/B fragments with vectorized `uint2` reads, double-buffers
-  the next K chunk and groups M tiles per B load.  B tiles use non-temporal
-  streaming loads because they are consumed once per expert.  The grid uses
-  the N-tile index as `x` and the expert index as `y`, so all N tiles of one
-  expert run consecutively and stream that expert's tiled weight matrix
+  Routed per-channel weights are packed into fragment-interleaved N32/K32
+  tiles: for every expert, N32 tile and K32 tile, each lane's 16-byte load
+  holds the two N16 B fragments consumed by the two `du_mma` calls, so one
+  vector load feeds both MMAs directly from VGPRs.  Weight bytes never enter
+  LDS on the default path; LDS only holds the 16x32 FP32 output tile.  This
+  is the fastest native compute path and is enabled by default.
+  `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
+  B tiles are staged into LDS with 16-byte cooperative loads and a
+  double-buffered K64 pipeline; the persistent experiment
+  (`GC_MOE_HCU_PERSIST=1`) also forces that legacy layout.  The grid uses the
+  N-tile index as `x` and the expert index as `y`, so all N tiles of one
+  expert run consecutively and stream that expert's weight matrix
   sequentially; this was materially faster than expert-fastest dispatch at
-  both 8 and 32 token/rank.  When the average rows per expert reaches four,
-  B weights are staged into LDS with 16-byte cooperative loads and a
-  double-buffered K64 pipeline; the direct-load kernel remains for sparse
-  rows, where the LDS barriers cost more than they save.  The grouped K128
-  kernel uses the LDS path from one row per expert because its FP32 group
-  accumulator raises register pressure even when the row count is one.
+  both 8 and 32 token/rank.  The grouped K128 kernel keeps the LDS path from
+  one row per expert because its FP32 group accumulator raises register
+  pressure even when the row count is one.
 
   For multi-expert local groups the L1 epilogue applies SwiGLU and writes a
   BF16 mid matrix; a per-route FP8 quantizer then feeds L2.  This removes the

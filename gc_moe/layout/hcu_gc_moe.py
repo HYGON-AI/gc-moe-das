@@ -7,6 +7,7 @@ output channel in the DeepGEMM HIPC N32 layout.  This module performs that
 one-time conversion and exposes the reference-side helpers used by tests.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -181,6 +182,21 @@ def _tile_fp8_weight(code, rows, k):
     return code.view(rows // 16, 16, k // 32, 32).permute(0, 2, 1, 3)
 
 
+def _tile_fp8_weight_reg(code, rows, k):
+    """Pack an FP8 ``[rows, k]`` matrix for register-direct MMA.
+
+    Each (N32, K32) block is stored as 64 lanes x (2 x 8B).  Lane ``l`` holds
+    ``rows`` fragment rows ``l & 15`` and K offset ``(l >> 4) * 8`` for both
+    N16 tiles, so one 16-byte load per lane feeds two ``du_mma`` calls without
+    an LDS round trip.
+    """
+    if rows % 32 or k % 32:
+        raise ValueError(
+            'register-direct FP8 weights need rows % 32 == 0 and k % 32 == 0')
+    return code.view(torch.uint8).view(
+        rows // 32, 2, 16, k // 32, 4, 8).permute(0, 3, 4, 2, 1, 5)
+
+
 FP8_GROUP_K = 128
 
 
@@ -210,6 +226,18 @@ def tile_fp8_weights(weight):
     return codes.view(experts, rows // 16, 16, k // 32, 32).permute(
         0, 1, 3, 2, 4).contiguous().view(
             experts, rows, k).view(torch.float8_e4m3fn)
+
+
+def tile_fp8_weights_reg(weight):
+    """Permute FP8 ``[E, N, K]`` into the register-direct MMA layout."""
+    experts, rows, k = weight.shape
+    if rows % 32 or k % 32:
+        raise ValueError(
+            'register-direct FP8 weights need N % 32 == 0 and K % 32 == 0')
+    codes = weight.view(torch.uint8)
+    return codes.view(experts, rows // 32, 2, 16, k // 32, 4, 8).permute(
+        0, 1, 4, 5, 3, 2, 6).contiguous().view(
+            experts, rows // 32, k // 32, 64, 2, 8)
 
 
 def untilt_fp8_weight(tiled, rows, k):
@@ -245,13 +273,25 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
     if rows != 2 * intermediate or codes2.shape[-2] != hidden:
         raise ValueError('invalid routed weight shapes for the FP8 native backend')
     device = codes1.device
-    w1_codes = torch.empty(
-        (experts, rows // 16, hidden // 32, 16, 32),
-        dtype=torch.uint8, device=device)
+    # Register-direct packing is the native per-channel default.  The
+    # persistent experiment still consumes the legacy LDS tile layout.
+    reg_layout = (os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
+                  and os.environ.get('GC_MOE_HCU_PERSIST') != '1')
+    if reg_layout:
+        w1_codes = torch.empty(
+            (experts, rows // 32, hidden // 32, 4, 16, 2, 8),
+            dtype=torch.uint8, device=device)
+        w2_codes = torch.empty(
+            (experts, hidden // 32, intermediate // 32, 4, 16, 2, 8),
+            dtype=torch.uint8, device=device)
+    else:
+        w1_codes = torch.empty(
+            (experts, rows // 16, hidden // 32, 16, 32),
+            dtype=torch.uint8, device=device)
+        w2_codes = torch.empty(
+            (experts, hidden // 16, intermediate // 32, 16, 32),
+            dtype=torch.uint8, device=device)
     w1_scales = torch.empty((experts, rows), dtype=torch.float32, device=device)
-    w2_codes = torch.empty(
-        (experts, hidden // 16, intermediate // 32, 16, 32),
-        dtype=torch.uint8, device=device)
     w2_scales = torch.empty((experts, hidden), dtype=torch.float32, device=device)
     for expert in range(experts):
         gate_up = sign_extend_u4(codes1[expert]).float() * scales1[expert].unsqueeze(1)
@@ -262,13 +302,20 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
         if experts >= 8:
             code1, scale1_flat = _interleave_gate_up_l1(
                 code1, scale1_flat, intermediate)
-        w1_codes[expert].copy_(_tile_fp8_weight(code1, rows, hidden))
+        if reg_layout:
+            w1_codes[expert].copy_(_tile_fp8_weight_reg(code1, rows, hidden))
+        else:
+            w1_codes[expert].copy_(_tile_fp8_weight(code1, rows, hidden))
         w1_scales[expert].copy_(scale1_flat)
         down = sign_extend_u4(codes2[expert]).float() * scales2[expert].unsqueeze(1)
         scale2 = down.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 448.0
         code2 = (down / scale2).clamp(-448.0, 448.0).to(
             torch.float8_e4m3fn).view(torch.uint8)
-        w2_codes[expert].copy_(_tile_fp8_weight(code2, hidden, intermediate))
+        if reg_layout:
+            w2_codes[expert].copy_(
+                _tile_fp8_weight_reg(code2, hidden, intermediate))
+        else:
+            w2_codes[expert].copy_(_tile_fp8_weight(code2, hidden, intermediate))
         w2_scales[expert].copy_(scale2.squeeze(1))
     return ((w1_codes.view(experts, rows, hidden), w1_scales),
             (w2_codes.view(experts, hidden, intermediate), w2_scales))

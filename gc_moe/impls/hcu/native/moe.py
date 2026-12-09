@@ -50,25 +50,34 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     else:
         gemm = lib.hcu_fp8_gemm
     if not grouped:
-        use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
-                   and (intermediate & 63) == 0)
-        if use_lds:
-            l1_gemm = (lib.hcu_fp8_gemm_l1_part if fast_lds
-                       else lib.hcu_fp8_gemm_l1_lds)
-            l2_gemm = (lib.hcu_fp8_gemm_lds_static if fast_lds
-                       else lib.hcu_fp8_gemm_lds)
-        elif (fast_direct and fused_l1 and (hidden & 31) == 0
-              and (intermediate & 31) == 0):
-            l1_gemm = lib.hcu_fp8_gemm_l1_fastd
-            l2_gemm = lib.hcu_fp8_gemm_lds_fastd
+        reg_layout = (os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
+                      and os.environ.get('GC_MOE_HCU_PERSIST') != '1')
+        if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
+            if fused_l1:
+                l1_gemm = lib.hcu_fp8_gemm_l1_reg
+            else:
+                gemm = lib.hcu_fp8_gemm_lds_reg
+            l2_gemm = lib.hcu_fp8_gemm_lds_reg
         else:
-            l1_gemm = lib.hcu_fp8_gemm_l1
-            l2_gemm = gemm
-        w1_tile = os.environ.get('GC_MOE_HCU_W1_TILE')
-        if fused_l1 and w1_tile == '64':
-            l1_gemm = lib.hcu_fp8_gemm_l1_n64
-        elif fused_l1 and w1_tile == '128':
-            l1_gemm = lib.hcu_fp8_gemm_l1_n128
+            use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
+                       and (intermediate & 63) == 0)
+            if use_lds:
+                l1_gemm = (lib.hcu_fp8_gemm_l1_part if fast_lds
+                           else lib.hcu_fp8_gemm_l1_lds)
+                l2_gemm = (lib.hcu_fp8_gemm_lds_static if fast_lds
+                           else lib.hcu_fp8_gemm_lds)
+            elif (fast_direct and fused_l1 and (hidden & 31) == 0
+                  and (intermediate & 31) == 0):
+                l1_gemm = lib.hcu_fp8_gemm_l1_fastd
+                l2_gemm = lib.hcu_fp8_gemm_lds_fastd
+            else:
+                l1_gemm = lib.hcu_fp8_gemm_l1
+                l2_gemm = gemm
+            w1_tile = os.environ.get('GC_MOE_HCU_W1_TILE')
+            if fused_l1 and w1_tile == '64':
+                l1_gemm = lib.hcu_fp8_gemm_l1_n64
+            elif fused_l1 and w1_tile == '128':
+                l1_gemm = lib.hcu_fp8_gemm_l1_n128
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
