@@ -24,7 +24,7 @@ def _stream(device):
 
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
-                          offsets):
+                          offsets, use_lds=False):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -43,11 +43,14 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         gemm = lib.hcu_fp8_gemm_small
     else:
         gemm = lib.hcu_fp8_gemm
+    use_lds = use_lds and fused_l1 and (hidden & 63) == 0 and (intermediate & 63) == 0
+    l1_gemm = lib.hcu_fp8_gemm_l1_lds if use_lds else lib.hcu_fp8_gemm_l1
+    l2_gemm = lib.hcu_fp8_gemm_lds if use_lds else gemm
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
     if fused_l1:
-        _check(lib, lib.hcu_fp8_gemm_l1(
+        _check(lib, l1_gemm(
             ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
             ctypes.c_void_p(l1_weights[0].data_ptr()),
@@ -85,7 +88,7 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             stream), 'swiglu')
 
     down = sym_buffer._native_down
-    _check(lib, gemm(
+    _check(lib, l2_gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
         ctypes.c_void_p(l2_weights[0].data_ptr()),
@@ -341,7 +344,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         max_routes, hidden, stream), 'gather rows')
 
     down = _run_experts_from_fp8(
-        sym_buffer, l1_weights, l2_weights, activation_clamp, offsets)
+        sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
+        use_lds=tokens * topk >= local_experts * 4)
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),
