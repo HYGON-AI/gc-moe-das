@@ -389,24 +389,22 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     stream = _stream(device)
     max_routes = sym_buffer._native_route_src.numel()
 
+    # Stage and publish the ids first, then quantize: peers' flags arrive while
+    # this rank is still quantizing, so the sync wait is off the critical path.
+    state.epoch += 1
+    _check(lib, lib.hcu_stage_ids_publish(
+        ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
+        ctypes.c_void_p(state.ids_all.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        ctypes.c_void_p(state.flags.data_ptr()),
+        rank, tokens, topk, state.epoch, stream), 'stage ids + publish')
+
     if tokens:
-        _check(lib, lib.hcu_quantize_rows_fp8_ids(
+        _check(lib, lib.hcu_quantize_rows_fp8(
             ctypes.c_void_p(sym_buffer.x.data_ptr()),
             ctypes.c_void_p(state.x_all.data_ptr()),
             ctypes.c_void_p(state.xs_all.data_ptr()),
-            tokens, hidden,
-            ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
-            ctypes.c_void_p(state.ids_all.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-            rank, tokens, topk, stream), 'quantize x + stage ids')
-
-    state.epoch += 1
-    _check(lib, lib.hcu_publish_gather_ids(
-        ctypes.c_void_p(state.flags.data_ptr()),
-        ctypes.c_void_p(state.peer_flags.data_ptr()),
-        ctypes.c_void_p(state.peer_ids.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        rank, ranks, tokens * topk, state.epoch, stream), 'publish + gather ids')
+            tokens, hidden, stream), 'quantize x')
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
@@ -417,7 +415,11 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
-        rank, local_experts, ranks, tokens, topk, stream), 'route build')
+        rank, local_experts, ranks, tokens, topk,
+        ctypes.c_void_p(state.peer_ids.data_ptr()),
+        ctypes.c_void_p(state.peer_flags.data_ptr()),
+        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        tokens * topk, state.epoch, stream), 'route build')
 
     _check(lib, lib.hcu_gather_rows_q(
         ctypes.c_void_p(state.peer_x.data_ptr()),
