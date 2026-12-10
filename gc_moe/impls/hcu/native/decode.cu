@@ -40,6 +40,7 @@ __device__ __forceinline__ uint2 hcu_load_stream(
 __global__ void hcu_copy_inputs_kernel(const __hip_bfloat16* x,
                                        __hip_bfloat16* x_all,
                                        const int64_t* ids, int32_t* ids_all,
+                                       int32_t* ids_self, int rank,
                                        int tokens, int hidden, int topk) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -49,8 +50,13 @@ __global__ void hcu_copy_inputs_kernel(const __hip_bfloat16* x,
             *reinterpret_cast<const uint4*>(x + i);
     }
     const int id_total = tokens * topk;
-    for (int i = idx; i < id_total; i += stride)
-        ids_all[i] = (int32_t)ids[i];
+    for (int i = idx; i < id_total; i += stride) {
+        const int32_t v = (int32_t)ids[i];
+        ids_all[i] = v;
+        // The local rank's slice of the gathered table is produced here, so
+        // the peer gather never has to copy it.
+        ids_self[rank * id_total + i] = v;
+    }
 }
 
 // Eight bf16 values per thread: one 16 B read, one 8 B write.  Same math as
@@ -813,12 +819,14 @@ __global__ void hcu_combine_kernel(const float* contrib, const float* weights,
 }
 
 extern "C" int hcu_copy_inputs(const void* x, void* x_all, const void* ids,
-                               void* ids_all, int tokens, int hidden, int topk,
+                               void* ids_all, void* ids_self, int rank,
+                               int tokens, int hidden, int topk,
                                hipStream_t stream) {
     if (tokens <= 0) return 0;
     hcu_copy_inputs_kernel<<<256, 256, 0, stream>>>(
         (const __hip_bfloat16*)x, (__hip_bfloat16*)x_all,
-        (const int64_t*)ids, (int32_t*)ids_all, tokens, hidden, topk);
+        (const int64_t*)ids, (int32_t*)ids_all, (int32_t*)ids_self, rank,
+        tokens, hidden, topk);
     return (int)hipGetLastError();
 }
 
@@ -1092,17 +1100,18 @@ extern "C" int hcu_wait_done(void* my_flags, void* peer_flags, int rank,
 }
 
 __global__ void hcu_gather_ids_kernel(int* const* peers, int* local,
-                                      int ranks, int count) {
+                                      int ranks, int count, int self) {
     const int rank = blockIdx.x;
+    if (rank == self) return;   // already staged locally
     for (int i = threadIdx.x; i < count; i += blockDim.x)
         local[rank * count + i] = peers[rank][i];
 }
 
 extern "C" int hcu_gather_ids(void** peers, void* local, int ranks, int count,
-                              hipStream_t stream) {
+                              int self, hipStream_t stream) {
     if (ranks <= 0 || count <= 0) return 0;
     hcu_gather_ids_kernel<<<ranks, 256, 0, stream>>>(
-        (int* const*)peers, (int*)local, ranks, count);
+        (int* const*)peers, (int*)local, ranks, count, self);
     return (int)hipGetLastError();
 }
 

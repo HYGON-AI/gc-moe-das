@@ -150,7 +150,8 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_grouped_lds.restype = ctypes.c_int
     library.hcu_copy_inputs.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p]
     library.hcu_copy_inputs.restype = ctypes.c_int
     library.hcu_swiglu_fp8.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -198,7 +199,7 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_wait_done.restype = ctypes.c_int
     library.hcu_gather_ids.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-        ctypes.c_void_p]
+        ctypes.c_int, ctypes.c_void_p]
     library.hcu_gather_ids.restype = ctypes.c_int
     library.hcu_count_routes.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,

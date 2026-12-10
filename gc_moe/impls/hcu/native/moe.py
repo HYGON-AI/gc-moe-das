@@ -387,7 +387,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(state.x_all.data_ptr()),
             ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
             ctypes.c_void_p(state.ids_all.data_ptr()),
-            tokens, hidden, topk, stream), 'copy inputs')
+            ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+            rank, tokens, hidden, topk, stream), 'copy inputs')
 
     state.epoch += 1
     _check(lib, lib.hcu_publish_wait(
@@ -398,7 +399,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     _check(lib, lib.hcu_gather_ids(
         ctypes.c_void_p(state.peer_ids.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ranks, tokens * topk, stream), 'gather ids')
+        ranks, tokens * topk, rank, stream), 'gather ids')
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
