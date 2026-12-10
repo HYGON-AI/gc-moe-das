@@ -382,13 +382,16 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     max_routes = sym_buffer._native_route_src.numel()
 
     if tokens:
-        _check(lib, lib.hcu_copy_inputs(
+        _check(lib, lib.hcu_quantize_rows_fp8(
             ctypes.c_void_p(sym_buffer.x.data_ptr()),
             ctypes.c_void_p(state.x_all.data_ptr()),
+            ctypes.c_void_p(state.xs_all.data_ptr()),
+            tokens, hidden, stream), 'quantize x')
+        _check(lib, lib.hcu_stage_ids(
             ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
             ctypes.c_void_p(state.ids_all.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-            rank, tokens, hidden, topk, stream), 'copy inputs')
+            rank, tokens, topk, stream), 'stage ids')
 
     state.epoch += 1
     _check(lib, lib.hcu_publish_wait(
@@ -422,8 +425,9 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
         rank, local_experts, ranks, tokens, topk, stream), 'build routes')
 
-    _check(lib, lib.hcu_gather_rows_fp8(
+    _check(lib, lib.hcu_gather_rows_q(
         ctypes.c_void_p(state.peer_x.data_ptr()),
+        ctypes.c_void_p(state.peer_xs.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
         ctypes.c_void_p(offsets.data_ptr()),

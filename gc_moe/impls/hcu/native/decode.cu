@@ -37,25 +37,16 @@ __device__ __forceinline__ uint2 hcu_load_stream(
     return value.v;
 }
 
-__global__ void hcu_copy_inputs_kernel(const __hip_bfloat16* x,
-                                       __hip_bfloat16* x_all,
-                                       const int64_t* ids, int32_t* ids_all,
-                                       int32_t* ids_self, int rank,
-                                       int tokens, int hidden, int topk) {
+__global__ void hcu_stage_ids_kernel(const int64_t* ids, int32_t* ids_all,
+                                     int32_t* ids_self, int rank, int count) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
-    const int x_total = tokens * hidden;
-    for (int i = idx * 8; i < x_total; i += stride * 8) {
-        *reinterpret_cast<uint4*>(x_all + i) =
-            *reinterpret_cast<const uint4*>(x + i);
-    }
-    const int id_total = tokens * topk;
-    for (int i = idx; i < id_total; i += stride) {
+    for (int i = idx; i < count; i += stride) {
         const int32_t v = (int32_t)ids[i];
         ids_all[i] = v;
         // The local rank's slice of the gathered table is produced here, so
         // the peer gather never has to copy it.
-        ids_self[rank * id_total + i] = v;
+        ids_self[rank * count + i] = v;
     }
 }
 
@@ -818,15 +809,14 @@ __global__ void hcu_combine_kernel(const float* contrib, const float* weights,
     out[idx] = __float2bfloat16(value);
 }
 
-extern "C" int hcu_copy_inputs(const void* x, void* x_all, const void* ids,
-                               void* ids_all, void* ids_self, int rank,
-                               int tokens, int hidden, int topk,
-                               hipStream_t stream) {
-    if (tokens <= 0) return 0;
-    hcu_copy_inputs_kernel<<<256, 256, 0, stream>>>(
-        (const __hip_bfloat16*)x, (__hip_bfloat16*)x_all,
+extern "C" int hcu_stage_ids(const void* ids, void* ids_all, void* ids_self,
+                             int rank, int tokens, int topk,
+                             hipStream_t stream) {
+    const int count = tokens * topk;
+    if (count <= 0) return 0;
+    hcu_stage_ids_kernel<<<256, 256, 0, stream>>>(
         (const int64_t*)ids, (int32_t*)ids_all, (int32_t*)ids_self, rank,
-        tokens, hidden, topk);
+        count);
     return (int)hipGetLastError();
 }
 
@@ -1189,35 +1179,25 @@ extern "C" int hcu_build_routes(const void* ids, void* cursor, void* route_src,
     return (int)hipGetLastError();
 }
 
-__global__ void hcu_gather_rows_fp8_kernel(const __hip_bfloat16* const* peers,
-                                           const int32_t* route_src,
-                                           const int32_t* route_token,
-                                           const int32_t* offsets, int experts,
-                                           uint8_t* out, float* scale,
-                                           int hidden) {
-    __shared__ float smem[HCU_THREADS];
+// The source rank quantizes its block once (per-row max), so the gather is a
+// plain fp8 + scale copy: half the bytes and no repeated max reduction.
+__global__ void hcu_gather_rows_q_kernel(const uint8_t* const* peers,
+                                         const float* const* peer_scale,
+                                         const int32_t* route_src,
+                                         const int32_t* route_token,
+                                         const int32_t* offsets, int experts,
+                                         uint8_t* out, float* scale,
+                                         int hidden) {
     const int total = offsets[experts];
+    const int vecs = hidden >> 4;
     for (int row = blockIdx.x; row < total; row += gridDim.x) {
-        const int tid = threadIdx.x;
-        const __hip_bfloat16* src =
-            peers[route_src[row]] + (int64_t)route_token[row] * hidden;
-        float local = 0.0f;
-        for (int i = tid; i < hidden; i += blockDim.x)
-            local = fmaxf(local, fabsf(__bfloat162float(src[i])));
-        smem[tid] = local;
-        hcu_workgroup_barrier();
-        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-            if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-            hcu_workgroup_barrier();
-        }
-        const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
-        if (tid == 0) scale[row] = s;
-        hcu_workgroup_barrier();
-        uint8_t* dst = out + (int64_t)row * hidden;
-        for (int i = tid; i < hidden; i += blockDim.x) {
-            __hip_fp8_e4m3 code(__bfloat162float(src[i]) / s);
-            dst[i] = *reinterpret_cast<uint8_t*>(&code);
-        }
+        const int src = route_src[row];
+        const int token = route_token[row];
+        const uint4* s = reinterpret_cast<const uint4*>(
+            peers[src] + (int64_t)token * hidden);
+        uint4* d = reinterpret_cast<uint4*>(out + (int64_t)row * hidden);
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) d[i] = s[i];
+        if (threadIdx.x == 0) scale[row] = peer_scale[src][token];
     }
 }
 
@@ -1289,17 +1269,18 @@ __global__ void hcu_combine_owners_kernel(const __hip_bfloat16* contrib,
     }
 }
 
-extern "C" int hcu_gather_rows_fp8(void** peers, const void* route_src,
-                                   const void* route_token, const void* offsets,
-                                   int experts, void* out, void* scale,
-                                   int max_routes, int hidden,
-                                   hipStream_t stream) {
-    if (max_routes <= 0) return 0;
+extern "C" int hcu_gather_rows_q(void** peers, void** peer_scale,
+                                 const void* route_src, const void* route_token,
+                                 const void* offsets, int experts, void* out,
+                                 void* scale, int max_routes, int hidden,
+                                 hipStream_t stream) {
+    if (max_routes <= 0 || (hidden & 15)) return 0;
     const int blocks = max_routes < 256 ? max_routes : 256;
-    hcu_gather_rows_fp8_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
-        (const __hip_bfloat16* const*)peers, (const int32_t*)route_src,
-        (const int32_t*)route_token, (const int32_t*)offsets, experts,
-        (uint8_t*)out, (float*)scale, hidden);
+    hcu_gather_rows_q_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
+        (const uint8_t* const*)peers, (const float* const*)peer_scale,
+        (const int32_t*)route_src, (const int32_t*)route_token,
+        (const int32_t*)offsets, experts, (uint8_t*)out, (float*)scale,
+        hidden);
     return (int)hipGetLastError();
 }
 

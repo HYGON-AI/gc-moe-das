@@ -60,6 +60,8 @@ class State:
     pools: list
     opened: list
     epoch: int = 0
+    xs_all: object = None
+    peer_xs: object = None
 
 
 def setup(sym_buffer):
@@ -73,8 +75,11 @@ def setup(sym_buffer):
     allocator = torch.cuda.memory.CUDAPluggableAllocator(
         lib._name, 'hcu_uncached_malloc', 'hcu_uncached_free')
     pools = []
-    x_all = _uncached(allocator, (capacity, hidden), torch.bfloat16,
+    # The source quantizes its block once; peers pull fp8 codes + the row
+    # scale instead of bf16, which halves the dispatch traffic.
+    x_all = _uncached(allocator, (capacity, hidden), torch.uint8,
                       device, pools)
+    xs_all = _uncached(allocator, (capacity,), torch.float32, device, pools)
     # The per-route down output is already bf16, so storing the contribution
     # in bf16 is exact and halves both the scatter and the combine traffic.
     contrib = _uncached(allocator, (ranks, capacity, topk, hidden),
@@ -83,6 +88,8 @@ def setup(sym_buffer):
     flags.zero_()
     ids_all = _uncached(allocator, (capacity, topk), torch.int32, device, pools)
     peer_x, opened = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
+    peer_xs, o = _exchange(lib, xs_all, ranks, rank, sym_buffer.group, device)
+    opened += o
     peer_contrib, o = _exchange(lib, contrib, ranks, rank, sym_buffer.group, device)
     opened += o
     peer_flags, o = _exchange(lib, flags, ranks, rank, sym_buffer.group, device)
@@ -90,7 +97,8 @@ def setup(sym_buffer):
     peer_ids, o = _exchange(lib, ids_all, ranks, rank, sym_buffer.group, device)
     opened += o
     state = State(lib, x_all, contrib, flags, ids_all, peer_x, peer_contrib,
-                  peer_flags, peer_ids, allocator, pools, opened)
+                  peer_flags, peer_ids, allocator, pools, opened,
+                  xs_all=xs_all, peer_xs=peer_xs)
     sym_buffer._ipc_state = state
     return state
 
@@ -104,6 +112,8 @@ def destroy(state):
         except Exception:
             pass
     state.x_all = None
+    state.xs_all = None
+    state.peer_xs = None
     state.contrib = None
     state.flags = None
     state.ids_all = None
