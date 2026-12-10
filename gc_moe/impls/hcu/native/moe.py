@@ -77,6 +77,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                    and (hidden % 128) == 0 and (intermediate & 255) == 0)
         n128_l1 = (ntile_env == '128' and fused_l1 and sk_warps
                    and (intermediate % 64) == 0 and (hidden & 255) == 0)
+        # Two M tiles per CTA share each B fragment, halving the weight
+        # re-read once experts exceed one 16-row tile.  It is neutral when
+        # they do not, so it rides on the high-row path.
+        mt2 = os.environ.get('GC_MOE_HCU_MT2', '1') != '0'
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
             if fused_l1 and persist_kernel and fast_lds:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
@@ -86,14 +90,21 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
             elif fused_l1 and sk_warps and n128_l1:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n128x
-                l2_gemm = (lib.hcu_fp8_gemm_lds_n128x if n128_l2
-                           else (lib.hcu_fp8_gemm_lds_n64x if n64x
-                                 else lib.hcu_fp8_gemm_lds_sk4k4))
+                if n128_l2:
+                    l2_gemm = (lib.hcu_fp8_gemm_lds_n128m if mt2
+                               else lib.hcu_fp8_gemm_lds_n128x)
+                else:
+                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
+                               else lib.hcu_fp8_gemm_lds_sk4k4)
             elif fused_l1 and sk_warps and n96x:
-                l1_gemm = lib.hcu_fp8_gemm_l1_n96
-                l2_gemm = (lib.hcu_fp8_gemm_lds_n128x if n128_l2
-                           else (lib.hcu_fp8_gemm_lds_n64x if n64x
-                                 else lib.hcu_fp8_gemm_lds_sk4k4))
+                l1_gemm = (lib.hcu_fp8_gemm_l1_n96m if mt2
+                           else lib.hcu_fp8_gemm_l1_n96)
+                if n128_l2:
+                    l2_gemm = (lib.hcu_fp8_gemm_lds_n128m if mt2
+                               else lib.hcu_fp8_gemm_lds_n128x)
+                else:
+                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
+                               else lib.hcu_fp8_gemm_lds_sk4k4)
             elif fused_l1 and sk_warps and n64x:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n64x
                 l2_gemm = lib.hcu_fp8_gemm_lds_n64x

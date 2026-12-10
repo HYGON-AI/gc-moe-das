@@ -71,9 +71,12 @@ Mirrors the PPU structure with our own kernels:
   CTA, six N16 tiles, published through LDS in two phases (12 KB) so five
   CTAs stay resident per CU.  In the same high-row regime L2 switches to
   N128: four adjacent N32 blocks, eight N16 tiles, two 16 KB LDS phases.
-  Both GEMMs divide 128 for these shapes.  `GC_MOE_HCU_NTILE=128` forces
-  N128 on both layers, `=96` forces N96 on L1 only, `=64` disables both,
-  and `=32` restores the N32 kernel.
+  Both GEMMs divide 128 for these shapes.  The high-row path also runs two
+  M tiles per CTA: each B fragment feeds both accumulators, which doubles
+  the independent MMA chains and halves the weight re-read for experts
+  spanning more than one 16-row tile.  `GC_MOE_HCU_MT2=0` disables it.
+  `GC_MOE_HCU_NTILE=128` forces N128 on both layers, `=96` forces N96 on
+  L1 only, `=64` disables both, and `=32` restores the N32 kernel.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a
   16x16x128 warp tile with eight independent du_mma instructions (four K
