@@ -75,8 +75,10 @@ def setup(sym_buffer):
     pools = []
     x_all = _uncached(allocator, (capacity, hidden), torch.bfloat16,
                       device, pools)
+    # The per-route down output is already bf16, so storing the contribution
+    # in bf16 is exact and halves both the scatter and the combine traffic.
     contrib = _uncached(allocator, (ranks, capacity, topk, hidden),
-                        torch.float32, device, pools)
+                        torch.bfloat16, device, pools)
     flags = _uncached(allocator, (2,), torch.int32, device, pools)
     flags.zero_()
     ids_all = _uncached(allocator, (capacity, topk), torch.int32, device, pools)

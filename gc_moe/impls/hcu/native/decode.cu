@@ -1221,7 +1221,7 @@ __global__ void hcu_gather_rows_fp8_kernel(const __hip_bfloat16* const* peers,
     }
 }
 
-__global__ void hcu_scatter_contrib_kernel(float* const* peers,
+__global__ void hcu_scatter_contrib_kernel(__hip_bfloat16* const* peers,
                                            const __hip_bfloat16* down,
                                            const int32_t* route_src,
                                            const int32_t* route_token,
@@ -1230,38 +1230,63 @@ __global__ void hcu_scatter_contrib_kernel(float* const* peers,
                                            int owner, int capacity, int topk,
                                            int hidden) {
     const int total = offsets[experts];
+    const int vecs = hidden >> 3;
     for (int row = blockIdx.x; row < total; row += gridDim.x) {
         const int tid = threadIdx.x;
-        float* dst = peers[route_src[row]] +
+        __hip_bfloat16* dst = peers[route_src[row]] +
             ((((int64_t)owner * capacity + route_token[row]) * topk +
               route_slot[row]) * hidden);
-        const __hip_bfloat16* src = down + (int64_t)row * hidden;
-        for (int i = tid; i < hidden; i += blockDim.x)
-            dst[i] = __bfloat162float(src[i]);
+        const uint4* src =
+            reinterpret_cast<const uint4*>(down + (int64_t)row * hidden);
+        uint4* dstv = reinterpret_cast<uint4*>(dst);
+        for (int i = tid; i < vecs; i += blockDim.x)
+            dstv[i] = src[i];
     }
 }
 
-__global__ void hcu_combine_owners_kernel(const float* contrib,
+__global__ void hcu_combine_owners_kernel(const __hip_bfloat16* contrib,
                                           const int32_t* ids,
                                           const float* weights,
                                           __hip_bfloat16* out, int tokens,
                                           int topk, int hidden, int ranks,
                                           int local_experts, int capacity) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = tokens * hidden;
-    if (idx >= total) return;
-    const int t = idx / hidden;
-    const int h = idx % hidden;
-    float value = 0.0f;
-    for (int k = 0; k < topk; ++k) {
-        const int expert = ids[t * topk + k];
-        if (expert < 0) continue;
-        const int owner = expert / local_experts;
-        if (owner >= ranks) continue;
-        value += contrib[(((int64_t)owner * capacity + t) * topk + k) *
-                         hidden + h] * weights[t * topk + k];
+    const int vecs = total >> 3;
+    for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < vecs;
+         v += gridDim.x * blockDim.x) {
+        const int base = v << 3;
+        const int t = base / hidden;
+        const int h = base - t * hidden;
+        float acc[8] = {};
+        for (int k = 0; k < topk; ++k) {
+            const int expert = ids[t * topk + k];
+            if (expert < 0) continue;
+            const int owner = expert / local_experts;
+            if (owner >= ranks) continue;
+            const __hip_bfloat16* p =
+                contrib + (((int64_t)owner * capacity + t) * topk + k) *
+                              hidden + h;
+            const __hip_bfloat162* p2 =
+                reinterpret_cast<const __hip_bfloat162*>(p);
+            const float w = weights[t * topk + k];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(p2[j]);
+                acc[2 * j] += f.x * w;
+                acc[2 * j + 1] += f.y * w;
+            }
+        }
+        uint4 o;
+        __hip_bfloat162* o2 = reinterpret_cast<__hip_bfloat162*>(&o);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __hip_bfloat162 t;
+            t.x = __float2bfloat16(acc[2 * j]);
+            t.y = __float2bfloat16(acc[2 * j + 1]);
+            o2[j] = t;
+        }
+        *reinterpret_cast<uint4*>(out + base) = o;
     }
-    out[idx] = __float2bfloat16(value);
 }
 
 extern "C" int hcu_gather_rows_fp8(void** peers, const void* route_src,
@@ -1288,7 +1313,7 @@ extern "C" int hcu_scatter_contrib(void** peers, const void* down,
     if (max_routes <= 0) return 0;
     const int blocks = max_routes < 256 ? max_routes : 256;
     hcu_scatter_contrib_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
-        (float* const*)peers, (const __hip_bfloat16*)down,
+        (__hip_bfloat16* const*)peers, (const __hip_bfloat16*)down,
         (const int32_t*)route_src, (const int32_t*)route_token,
         (const int32_t*)route_slot, (const int32_t*)offsets, experts, owner,
         capacity, topk, hidden);
@@ -1302,9 +1327,11 @@ extern "C" int hcu_combine_owners(const void* contrib, const void* ids,
                                   hipStream_t stream) {
     const int total = tokens * hidden;
     if (total <= 0) return 0;
-    const int blocks = (total + HCU_THREADS - 1) / HCU_THREADS;
+    const int vecs = total >> 3;
+    const int blocks = (vecs + HCU_THREADS - 1) / HCU_THREADS;
     hcu_combine_owners_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
-        (const float*)contrib, (const int32_t*)ids, (const float*)weights,
+        (const __hip_bfloat16*)contrib, (const int32_t*)ids,
+        (const float*)weights,
         (__hip_bfloat16*)out, tokens, topk, hidden, ranks, local_experts,
         capacity);
     return (int)hipGetLastError();
