@@ -7,13 +7,18 @@
 // contiguously.  The two streams of a CTA are the two adjacent blocks.
 //
 // Eight independent du_mma chains per warp (4 N16 tiles x KPAR2).
-template <bool FUSE_L1, int WARPS, int KPAR>
+template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false>
 __global__ __launch_bounds__(64 * WARPS)
 void hcu_fp8_gemm_n64_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
-        int K, int N, float clamp) {
+        int K, int N, float clamp,
+        // Used only when SCATTER: write each down row straight into the
+        // source rank's contribution buffer instead of the local route buffer.
+        __hip_bfloat16* const* peers, const int32_t* route_src,
+        const int32_t* route_token, const int32_t* route_slot,
+        int owner, int capacity, int topk) {
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -176,7 +181,17 @@ void hcu_fp8_gemm_n64_kernel(
                     const int col = g * 64 + c;
                     value *= x_scale[row] *
                              w_scale[(int64_t)e * N + col];
-                    out[(int64_t)row * N + col] = __float2bfloat16(value);
+                    if constexpr (SCATTER) {
+                        __hip_bfloat16* dst =
+                            peers[route_src[row]] +
+                            (((int64_t)owner * capacity +
+                              route_token[row]) * topk + route_slot[row]) *
+                                N + col;
+                        *dst = __float2bfloat16(value);
+                    } else {
+                        out[(int64_t)row * N + col] =
+                            __float2bfloat16(value);
+                    }
                 }
             }
         }
@@ -184,19 +199,25 @@ void hcu_fp8_gemm_n64_kernel(
     }
 }
 
-template <bool FUSE_L1, int WARPS, int KPAR>
+template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false>
 static int hcu_fp8_gemm_n64_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
-        hipStream_t stream) {
+        hipStream_t stream,
+        __hip_bfloat16* const* peers = nullptr,
+        const int32_t* route_src = nullptr,
+        const int32_t* route_token = nullptr,
+        const int32_t* route_slot = nullptr, int owner = 0, int capacity = 0,
+        int topk = 0) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 63)) return 2;
     if (((k >> 5) % (WARPS * KPAR)) != 0) return 2;
     const dim3 grid(n / 64, experts);
-    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR>
+    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
-            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp);
+            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp,
+            peers, route_src, route_token, route_slot, owner, capacity, topk);
     return (int)hipGetLastError();
 }
 
@@ -217,3 +238,18 @@ static int hcu_fp8_gemm_n64_launch(
     }
 
 HCU_REG_N64_WRAP(n64, 4, 2)
+
+// L2 variant whose epilogue writes the down rows straight into the source
+// rank's contribution buffer: no route buffer, no scatter kernel.
+extern "C" int hcu_fp8_gemm_lds_n64_scatter(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream, void* peers, const void* route_src,
+        const void* route_token, const void* route_slot, int owner,
+        int capacity, int topk) {
+    return hcu_fp8_gemm_n64_launch<false, 4, 2, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream,
+        (__hip_bfloat16* const*)peers, (const int32_t*)route_src,
+        (const int32_t*)route_token, (const int32_t*)route_slot, owner,
+        capacity, topk);
+}

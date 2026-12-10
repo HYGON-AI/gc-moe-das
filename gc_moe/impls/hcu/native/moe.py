@@ -26,7 +26,7 @@ def _stream(device):
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
                           fast_lds=False, fast_direct=False, sk_warps=0,
-                          hot_rows=False):
+                          hot_rows=False, scatter=None):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -175,6 +175,13 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             stream), 'swiglu')
 
     down = sym_buffer._native_down
+    # N64 L2 can write the down rows straight into the source rank's
+    # contribution buffer, which removes the scatter kernel and the route
+    # buffer round trip.  Other L2 variants keep the separate scatter.
+    fused_scatter = scatter is not None and \
+        l2_gemm is lib.hcu_fp8_gemm_lds_n64
+    if fused_scatter:
+        l2_gemm = lib.hcu_fp8_gemm_lds_n64_scatter
     _check(lib, l2_gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
@@ -182,8 +189,9 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(l2_weights[1].data_ptr()),
         ctypes.c_void_p(offsets_device.data_ptr()),
         ctypes.c_void_p(down.data_ptr()),
-        local_experts, intermediate, hidden, stream), 'l2 gemm')
-    return down
+        local_experts, intermediate, hidden, stream,
+        *(scatter if fused_scatter else ())), 'l2 gemm')
+    return None if fused_scatter else down
 
 
 def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
@@ -431,17 +439,24 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         fast_lds=persistent and routes < local_experts * 12,
         fast_direct=persistent and routes >= local_experts,
         sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
-        hot_rows=(routes >= local_experts * 12))
+        hot_rows=(routes >= local_experts * 12),
+        scatter=(
+            ctypes.c_void_p(state.peer_contrib.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+            rank, capacity, topk))
 
-    _check(lib, lib.hcu_scatter_contrib(
-        ctypes.c_void_p(state.peer_contrib.data_ptr()),
-        ctypes.c_void_p(down.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
-        ctypes.c_void_p(offsets.data_ptr()),
-        local_experts, rank, capacity, topk, hidden, max_routes, stream),
-        'scatter')
+    if down is not None:
+        _check(lib, lib.hcu_scatter_contrib(
+            ctypes.c_void_p(state.peer_contrib.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+            ctypes.c_void_p(offsets.data_ptr()),
+            local_experts, rank, capacity, topk, hidden, max_routes, stream),
+            'scatter')
     _check(lib, lib.hcu_wait_done(
         ctypes.c_void_p(state.flags.data_ptr()),
         ctypes.c_void_p(state.peer_flags.data_ptr()),
