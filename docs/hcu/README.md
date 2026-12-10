@@ -67,26 +67,23 @@ Mirrors the PPU structure with our own kernels:
   is a fully coalesced 1 KB stream; the CTA halves A traffic and the CTA
   count while issuing eight independent MMA chains per warp.  It reads the
   same packed weights as N32 and is the default.  When experts average at
-  least 12 routed rows, L1 switches to N96: three adjacent N32 blocks per
-  CTA, six N16 tiles, published through LDS in two phases (12 KB) so five
-  CTAs stay resident per CU.  In the same high-row regime L2 switches to
-  N128: four adjacent N32 blocks, eight N16 tiles, two 16 KB LDS phases.
-  Both GEMMs divide 128 for these shapes.  The high-row path groups M tiles
-  so each B fragment is shared: L1 greedily runs groups of three through the
-  MT3 schedule and the trailing one/two-tile group through MT2, while L2
-  runs up to three tiles per CTA.  This halves the weight re-read for
-  experts spanning more than one 16-row tile and keeps the same cost when
-  they do not, so hot experts with 33-48 rows no longer fall back to a
-  second weight read.  `GC_MOE_HCU_MTILE=2` restores the old MT2 kernels,
-  `=1` (or `GC_MOE_HCU_MT2=0`) drops to single-M.
-  `GC_MOE_HCU_NTILE=128` forces N128 on both layers, `=96` forces N96 on
-  L1 only, `=64` disables both, and `=32` restores the N32 kernel.
+  least 12 routed rows, both layers switch to N128: four adjacent N32
+  blocks per CTA, eight N16 tiles, two 16 KB LDS phases.  The high-row path
+  groups M tiles so each B fragment is shared: L1 greedily runs groups of
+  three through the MT3 schedule and the trailing one/two-tile group through
+  MT2, while L2 runs up to three tiles per CTA.  This halves the weight
+  re-read for experts spanning more than one 16-row tile and keeps the same
+  cost when they do not, so hot experts with 33-48 rows no longer fall back
+  to a second weight read.  `GC_MOE_HCU_MTILE=2` selects the MT2-only N128
+  kernel, `=1` (or `GC_MOE_HCU_MT2=0`) drops to single-M.
+  `GC_MOE_HCU_NTILE=128` forces N128 on both layers, `=64` disables it,
+  and `=32` restores the N32 kernel; `=96` is retired and treated as auto.
   `GC_MOE_HCU_BUF_LOAD=1` rebuilds the native library with
-  `-DHCU_BUF_LOAD=1` and switches the N64 and N96 L1 weight/activation
+  `-DHCU_BUF_LOAD=1` and switches the N64 and N128 L1 weight/activation
   loads to asm MUBUF `buffer_load_dwordx4`/`dwordx2` (`offen`, 32-bit byte
   offsets).  It is off by default: the buffer path saves a few VGPRs but
   the kernels are LDS-bound, and the measured end-to-end effect is within
-  noise.  The N96 hybrid drains with a full `vmcnt(0)` because partial
+  noise.  The N128 L1 hybrid drains with a full `vmcnt(0)` because partial
   manual waits interact badly with interleaved MT2/MT3 groups.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a

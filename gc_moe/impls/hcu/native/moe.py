@@ -26,7 +26,7 @@ def _stream(device):
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
                           fast_lds=False, fast_direct=False, sk_warps=0,
-                          n96=False):
+                          hot_rows=False):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -60,27 +60,25 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         # N64 covers two consecutive N32 blocks; it reads the same packed
         # weights and needs N % 64 == 0 and K % 256 == 0 for both GEMMs.
         ntile_env = os.environ.get('GC_MOE_HCU_NTILE', 'auto')
+        if ntile_env == '96':
+            # N96 is retired; the N128 hybrid supersedes it.
+            ntile_env = 'auto'
         n64x = (ntile_env != '32' and (hidden & 255) == 0
                 and (intermediate & 255) == 0)
-        # N96 covers three adjacent N32 blocks.  Only L1 (2 * intermediate)
-        # is divisible by 96 for these shapes, and the kernel wins only once
-        # experts average at least 12 routed rows; below that N64 is better.
-        high_rows = n96 or ntile_env in ('96', '128')
-        n96x = (ntile_env in ('auto', '96') and fused_l1 and sk_warps
-                and high_rows
-                and (intermediate % 48) == 0 and (hidden & 255) == 0)
-        # N128 covers four adjacent N32 blocks.  Both GEMMs divide 128 for
-        # these shapes; it is used for L2 in the high-row regime and for L1
-        # when forced with GC_MOE_HCU_NTILE=128.
-        n128_l2 = (ntile_env in ('auto', '128')
-                   and (high_rows or ntile_env == '128')
-                   and (hidden % 128) == 0 and (intermediate & 255) == 0)
-        n128_l1 = (ntile_env == '128' and fused_l1 and sk_warps
+        # The high-row path uses N128 for both layers: four adjacent N32
+        # blocks per CTA.  L1 also needs 2 * intermediate divisible by 128.
+        # It activates once experts average at least 12 routed rows; below
+        # that N64 is better.
+        high_rows = hot_rows or ntile_env == '128'
+        n128_l1 = (ntile_env in ('auto', '128') and fused_l1 and sk_warps
+                   and high_rows
                    and (intermediate % 64) == 0 and (hidden & 255) == 0)
+        n128_l2 = (ntile_env in ('auto', '128') and high_rows
+                   and (hidden % 128) == 0 and (intermediate & 255) == 0)
         # Multi-M-tile grouping shares each B fragment between the M tiles.
-        # MTILE=3 (default) uses the N96 hybrid: groups of three run the MT3
-        # schedule, trailing one/two-tile groups keep MT2.  MTILE=2 keeps the
-        # old MT2 kernels, MTILE=1 / MT2=0 drops to single-M.
+        # MTILE=3 (default) uses the N128 hybrid: groups of three run the MT3
+        # schedule, trailing one/two-tile groups keep MT2.  MTILE=2 uses the
+        # MT2-only N128 kernel, MTILE=1 / MT2=0 drops to single-M.
         mtile = os.environ.get('GC_MOE_HCU_MTILE', '3')
         if os.environ.get('GC_MOE_HCU_MT2') == '0':
             mtile = '1'
@@ -92,24 +90,12 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
             elif fused_l1 and sk_warps and n128_l1:
-                l1_gemm = lib.hcu_fp8_gemm_l1_n128x
-                if n128_l2:
-                    if mtile == '3':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128mt3
-                    elif mtile == '2':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128m
-                    else:
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128x
-                else:
-                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
-                               else lib.hcu_fp8_gemm_lds_sk4k4)
-            elif fused_l1 and sk_warps and n96x:
                 if mtile == '3':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n96h
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128h
                 elif mtile == '2':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n96m
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128h2
                 else:
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n96
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128x
                 if n128_l2:
                     if mtile == '3':
                         l2_gemm = lib.hcu_fp8_gemm_lds_n128mt3
@@ -218,7 +204,7 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
         rows_total, sym_buffer.hidden, stream), 'quantize x')
     return _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
-        n96=rows_total >= sym_buffer.layout.local_experts * 12)
+        hot_rows=rows_total >= sym_buffer.layout.local_experts * 12)
 
 
 def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
@@ -459,7 +445,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         fast_lds=persistent and routes < local_experts * 12,
         fast_direct=persistent and routes >= local_experts,
         sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
-        n96=(routes >= local_experts * 12))
+        hot_rows=(routes >= local_experts * 12))
 
     _check(lib, lib.hcu_scatter_contrib(
         ctypes.c_void_p(state.peer_contrib.data_ptr()),

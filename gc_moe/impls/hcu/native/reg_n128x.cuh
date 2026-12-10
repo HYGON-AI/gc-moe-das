@@ -5,9 +5,9 @@
 // KPAR2 yields 16 independent du_mma chains per warp.  The eight tiles are
 // published to LDS in two phases of four (16 KB), keeping four CTAs per CU.
 //
-// L2 uses this kernel when experts average at least 12 routed rows; L1 uses
-// N96 in that regime because the three-block kernel needs less LDS and is a
-// touch faster, while L2 benefits from the wider 128-column reuse.
+// The single-M-tile N128 kernel is the MTILE=1 fallback; the high-row
+// default uses the MT2/MT3 hybrid on L1 (reg_n128h) and the MT3 kernel on
+// L2 (reg_n128t).
 template <bool FUSE_L1, int WARPS, int KPAR, int PHASES, bool PACK128>
 __global__ __launch_bounds__(64 * WARPS)
 void hcu_fp8_gemm_reg_n128x_kernel(
