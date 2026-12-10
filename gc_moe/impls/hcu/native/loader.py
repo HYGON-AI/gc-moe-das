@@ -148,10 +148,16 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_grouped.restype = ctypes.c_int
     library.hcu_fp8_gemm_grouped_lds.argtypes = list(library.hcu_fp8_gemm.argtypes)
     library.hcu_fp8_gemm_grouped_lds.restype = ctypes.c_int
-    library.hcu_stage_ids.argtypes = [
+    library.hcu_quantize_rows_fp8_ids.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-    library.hcu_stage_ids.restype = ctypes.c_int
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    library.hcu_quantize_rows_fp8_ids.restype = ctypes.c_int
+    library.hcu_publish_gather_ids.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p]
+    library.hcu_publish_gather_ids.restype = ctypes.c_int
     library.hcu_swiglu_fp8.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
@@ -188,18 +194,10 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_ipc_open.restype = ctypes.c_int
     library.hcu_ipc_close.argtypes = [ctypes.c_void_p]
     library.hcu_ipc_close.restype = ctypes.c_int
-    library.hcu_publish_wait.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_void_p]
-    library.hcu_publish_wait.restype = ctypes.c_int
     library.hcu_wait_done.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_void_p]
     library.hcu_wait_done.restype = ctypes.c_int
-    library.hcu_gather_ids.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_void_p]
-    library.hcu_gather_ids.restype = ctypes.c_int
     library.hcu_route_build.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,

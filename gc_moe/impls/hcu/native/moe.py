@@ -382,27 +382,23 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     max_routes = sym_buffer._native_route_src.numel()
 
     if tokens:
-        _check(lib, lib.hcu_quantize_rows_fp8(
+        _check(lib, lib.hcu_quantize_rows_fp8_ids(
             ctypes.c_void_p(sym_buffer.x.data_ptr()),
             ctypes.c_void_p(state.x_all.data_ptr()),
             ctypes.c_void_p(state.xs_all.data_ptr()),
-            tokens, hidden, stream), 'quantize x')
-        _check(lib, lib.hcu_stage_ids(
+            tokens, hidden,
             ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
             ctypes.c_void_p(state.ids_all.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-            rank, tokens, topk, stream), 'stage ids')
+            rank, tokens, topk, stream), 'quantize x + stage ids')
 
     state.epoch += 1
-    _check(lib, lib.hcu_publish_wait(
+    _check(lib, lib.hcu_publish_gather_ids(
         ctypes.c_void_p(state.flags.data_ptr()),
         ctypes.c_void_p(state.peer_flags.data_ptr()),
-        rank, ranks, state.epoch, stream), 'publish wait')
-
-    _check(lib, lib.hcu_gather_ids(
         ctypes.c_void_p(state.peer_ids.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ranks, tokens * topk, rank, stream), 'gather ids')
+        rank, ranks, tokens * topk, state.epoch, stream), 'publish + gather ids')
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
