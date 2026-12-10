@@ -1,0 +1,53 @@
+#pragma once
+
+// Compile-time switch for the MUBUF buffer_load path in the native
+// per-channel GEMM kernels.  The loader passes -DHCU_BUF_LOAD=1 when
+// GC_MOE_HCU_BUF_LOAD=1; the default 0 keeps compiler-generated
+// global_load_dwordx4 addressing.
+#ifndef HCU_BUF_LOAD
+#define HCU_BUF_LOAD 0
+#endif
+
+// gfx938 needs the asm `offen` form: the compiler builtin emits `idxen`,
+// which ignores the per-lane index on this target.
+struct __attribute__((packed)) hcu_buffer_resource {
+    const void* ptr;
+    uint32_t range;
+    uint32_t config;
+};
+
+typedef int32_t hcu_i32x4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ hcu_i32x4 hcu_make_buffer(const void* ptr) {
+    hcu_buffer_resource res{ptr, 0xffffffffu, 0x00020000u};
+    hcu_i32x4 r = __builtin_bit_cast(hcu_i32x4, res);
+    r.x = __builtin_amdgcn_readfirstlane(r.x);
+    r.y = __builtin_amdgcn_readfirstlane(r.y);
+    r.z = __builtin_amdgcn_readfirstlane(r.z);
+    r.w = __builtin_amdgcn_readfirstlane(r.w);
+    return r;
+}
+
+__device__ __forceinline__ void hcu_buf_load16(
+        uint4& v, hcu_i32x4 res, uint32_t off) {
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen offset:0"
+                 : "=v"(v) : "v"(off), "s"(res) : "memory");
+}
+
+__device__ __forceinline__ void hcu_buf_load8(
+        uint2& v, hcu_i32x4 res, uint32_t off) {
+    asm volatile("buffer_load_dwordx2 %0, %1, %2, 0 offen offset:0"
+                 : "=v"(v) : "v"(off), "s"(res) : "memory");
+}
+
+// The v_mov token makes the wait's output depend on the loaded register, so
+// the compiler keeps the consumers after the wait.
+__device__ __forceinline__ void hcu_buf_wait3(uint32_t& tok) {
+    asm volatile("s_waitcnt vmcnt(3)\n\tv_mov_b32 %0, %0"
+                 : "+v"(tok) : : "memory");
+}
+
+__device__ __forceinline__ void hcu_buf_wait0(uint32_t& tok) {
+    asm volatile("s_waitcnt vmcnt(0)\n\tv_mov_b32 %0, %0"
+                 : "+v"(tok) : : "memory");
+}

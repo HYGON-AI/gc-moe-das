@@ -32,8 +32,10 @@ def _arch() -> str:
 
 def _build(cache_dir: Path, source: Path) -> ctypes.CDLL:
     compiler = _compiler()
+    buf_load = '1' if os.environ.get('GC_MOE_HCU_BUF_LOAD') == '1' else '0'
     flags = ('-std=c++17', '-O3', f'--offload-arch={_arch()}', '-shared', '-fPIC',
-             '-fno-fast-math', '-ffp-contract=off')
+             '-fno-fast-math', '-ffp-contract=off',
+             f'-DHCU_BUF_LOAD={buf_load}')
     key = hashlib.sha256()
     key.update(repr(flags).encode())
     key.update(compiler.encode())

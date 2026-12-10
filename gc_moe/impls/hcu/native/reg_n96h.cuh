@@ -12,16 +12,44 @@ __device__ __forceinline__ void hcu_n96_group(
         __hip_bfloat16* out, int K, int N, float clamp,
         int e, int g, int warp, int lane, int start, int end,
         int ktiles, int k_per, int k0, int64_t block_stride,
-        int m0, int nm, float (*partial)[16 * 48]) {
+        int m0, int nm, float (*partial)[16 * 48],
+        hcu_i32x4 res_a, hcu_i32x4 res_b) {
     const int frag_row = lane & 0xf;
     const int frag_col = (lane >> 4) << 3;
+#if !HCU_BUF_LOAD
     const int nt32 = N >> 5;
+#endif
     const int row00 = start + (m0 << 4);
     DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][MTMAX][6]{};
 
     for (int i = 0; i < k_per; i += KPAR) {
         uint4 b[KPAR][3];
         uint2 a[KPAR][MTMAX];
+#if HCU_BUF_LOAD
+        const uint32_t blk =
+            (uint32_t)(g * 3 * ktiles * 1024) + (uint32_t)lane * 16;
+        const uint32_t bstride = (uint32_t)block_stride;
+#pragma unroll
+        for (int j = 0; j < KPAR; ++j) {
+            const int kt = k0 + i + j;
+            const uint32_t boff = blk + (uint32_t)(kt * 1024);
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                hcu_buf_load16(b[j][s], res_b, boff + s * bstride);
+            }
+#pragma unroll
+            for (int m = 0; m < MTMAX; ++m) {
+                if (m < nm) {
+                    int row = row00 + m * 16 + frag_row;
+                    if (row >= end) row = end - 1;
+                    const uint32_t aoff =
+                        (uint32_t)((int64_t)row * K + kt * 32 + frag_col);
+                    hcu_buf_load8(a[j][m], res_a, aoff);
+                }
+            }
+        }
+        hcu_buf_wait0(b[0][0].x);
+#else
 #pragma unroll
         for (int j = 0; j < KPAR; ++j) {
             const int kt = k0 + i + j;
@@ -42,6 +70,7 @@ __device__ __forceinline__ void hcu_n96_group(
                 }
             }
         }
+#endif
 #pragma unroll
         for (int j = 0; j < KPAR; ++j) {
 #pragma unroll
@@ -152,6 +181,9 @@ void hcu_fp8_gemm_reg_n96h_kernel(
     const int k_per = ktiles / WARPS;
     const int k0 = warp * k_per;
     const int64_t block_stride = (int64_t)ktiles * 1024;
+    const hcu_i32x4 res_a = hcu_make_buffer(x);
+    const hcu_i32x4 res_b =
+        hcu_make_buffer(w + (int64_t)e * ((int64_t)N * K));
     __shared__ float partial[WARPS][16 * 48];
 
     for (int m0 = 0; m0 < mtiles; ) {
@@ -159,13 +191,14 @@ void hcu_fp8_gemm_reg_n96h_kernel(
         if (remaining >= 3) {
             hcu_n96_group<WARPS, PHASES, 1, 3>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
-                start, end, ktiles, k_per, k0, block_stride, m0, 3, partial);
+                start, end, ktiles, k_per, k0, block_stride, m0, 3, partial,
+                res_a, res_b);
             m0 += 3;
         } else {
             hcu_n96_group<WARPS, PHASES, 2, 2>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
                 start, end, ktiles, k_per, k0, block_stride, m0, remaining,
-                partial);
+                partial, res_a, res_b);
             m0 += remaining;
         }
     }

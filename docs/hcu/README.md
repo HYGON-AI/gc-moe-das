@@ -81,6 +81,13 @@ Mirrors the PPU structure with our own kernels:
   `=1` (or `GC_MOE_HCU_MT2=0`) drops to single-M.
   `GC_MOE_HCU_NTILE=128` forces N128 on both layers, `=96` forces N96 on
   L1 only, `=64` disables both, and `=32` restores the N32 kernel.
+  `GC_MOE_HCU_BUF_LOAD=1` rebuilds the native library with
+  `-DHCU_BUF_LOAD=1` and switches the N64 and N96 L1 weight/activation
+  loads to asm MUBUF `buffer_load_dwordx4`/`dwordx2` (`offen`, 32-bit byte
+  offsets).  It is off by default: the buffer path saves a few VGPRs but
+  the kernels are LDS-bound, and the measured end-to-end effect is within
+  noise.  The N96 hybrid drains with a full `vmcnt(0)` because partial
+  manual waits interact badly with interleaved MT2/MT3 groups.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a
   16x16x128 warp tile with eight independent du_mma instructions (four K

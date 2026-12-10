@@ -25,19 +25,46 @@ void hcu_fp8_gemm_reg_n64x_kernel(
     const int frag_row = lane & 0xf;
     const int frag_col = (lane >> 4) << 3;
     const int mtiles = (end - start + 15) >> 4;
+#if !HCU_BUF_LOAD
     const int nt32 = N >> 5;
+#endif
     const int ktiles = K >> 5;
     const int k_per = ktiles / WARPS;
     const int k0 = warp * k_per;
+#if HCU_BUF_LOAD
+    const hcu_i32x4 res_a = hcu_make_buffer(x);
+    const hcu_i32x4 res_b =
+        hcu_make_buffer(w + (int64_t)e * ((int64_t)N * K));
+#endif
     __shared__ float partial[WARPS][16 * 64];
 
     for (int m0 = 0; m0 < mtiles; ++m0) {
+#if HCU_BUF_LOAD
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
         const int row0 = start + (m0 << 4);
         DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][4]{};
 
         for (int i = 0; i < k_per; i += KPAR) {
             uint4 b[KPAR][2];
             uint2 a[KPAR];
+#if HCU_BUF_LOAD
+            const uint32_t blk0 = (uint32_t)((g << 1) * ktiles * 1024);
+            const uint32_t blk1 = blk0 + (uint32_t)(ktiles * 1024);
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                int row = row0 + frag_row;
+                if (row >= end) row = end - 1;
+                const int kt = k0 + i + j;
+                const uint32_t aoff =
+                    (uint32_t)((int64_t)row * K + kt * 32 + frag_col);
+                const uint32_t boff = blk0 + (uint32_t)(kt * 1024) +
+                                      (uint32_t)lane * 16;
+                hcu_buf_load8(a[j], res_a, aoff);
+                hcu_buf_load16(b[j][0], res_b, boff);
+                hcu_buf_load16(b[j][1], res_b, boff + (blk1 - blk0));
+            }
+#else
 #pragma unroll
             for (int j = 0; j < KPAR; ++j) {
                 int row = row0 + frag_row;
@@ -54,8 +81,16 @@ void hcu_fp8_gemm_reg_n64x_kernel(
                 b[j][0] = *reinterpret_cast<const uint4*>(w + base0);
                 b[j][1] = *reinterpret_cast<const uint4*>(w + base1);
             }
+#endif
 #pragma unroll
             for (int j = 0; j < KPAR; ++j) {
+#if HCU_BUF_LOAD
+                if (j == 0) {
+                    hcu_buf_wait3(b[0][0].x);
+                } else {
+                    hcu_buf_wait0(b[j][0].x);
+                }
+#endif
                 DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3,
                            row_major> af;
                 *reinterpret_cast<uint2*>(af.x) = a[j];
