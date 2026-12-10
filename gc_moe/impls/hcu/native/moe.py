@@ -77,10 +77,13 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                    and (hidden % 128) == 0 and (intermediate & 255) == 0)
         n128_l1 = (ntile_env == '128' and fused_l1 and sk_warps
                    and (intermediate % 64) == 0 and (hidden & 255) == 0)
-        # Two M tiles per CTA share each B fragment, halving the weight
-        # re-read once experts exceed one 16-row tile.  It is neutral when
-        # they do not, so it rides on the high-row path.
-        mt2 = os.environ.get('GC_MOE_HCU_MT2', '1') != '0'
+        # Multi-M-tile grouping shares each B fragment between the M tiles.
+        # MTILE=3 (default) uses the N96 hybrid: groups of three run the MT3
+        # schedule, trailing one/two-tile groups keep MT2.  MTILE=2 keeps the
+        # old MT2 kernels, MTILE=1 / MT2=0 drops to single-M.
+        mtile = os.environ.get('GC_MOE_HCU_MTILE', '3')
+        if os.environ.get('GC_MOE_HCU_MT2') == '0':
+            mtile = '1'
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
             if fused_l1 and persist_kernel and fast_lds:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
@@ -91,17 +94,29 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             elif fused_l1 and sk_warps and n128_l1:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n128x
                 if n128_l2:
-                    l2_gemm = (lib.hcu_fp8_gemm_lds_n128m if mt2
-                               else lib.hcu_fp8_gemm_lds_n128x)
+                    if mtile == '3':
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128mt3
+                    elif mtile == '2':
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128m
+                    else:
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128x
                 else:
                     l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
                                else lib.hcu_fp8_gemm_lds_sk4k4)
             elif fused_l1 and sk_warps and n96x:
-                l1_gemm = (lib.hcu_fp8_gemm_l1_n96m if mt2
-                           else lib.hcu_fp8_gemm_l1_n96)
+                if mtile == '3':
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n96h
+                elif mtile == '2':
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n96m
+                else:
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n96
                 if n128_l2:
-                    l2_gemm = (lib.hcu_fp8_gemm_lds_n128m if mt2
-                               else lib.hcu_fp8_gemm_lds_n128x)
+                    if mtile == '3':
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128mt3
+                    elif mtile == '2':
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128m
+                    else:
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128x
                 else:
                     l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
                                else lib.hcu_fp8_gemm_lds_sk4k4)
