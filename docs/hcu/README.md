@@ -69,8 +69,10 @@ Mirrors the PPU structure with our own kernels:
   same packed weights as N32 and is the default.  When experts average at
   least 12 routed rows, L1 switches to N96: three adjacent N32 blocks per
   CTA, six N16 tiles, published through LDS in two phases (12 KB) so five
-  CTAs stay resident per CU.  L2 remains N64 because the hidden size is not
-  a multiple of 96.  `GC_MOE_HCU_NTILE=96` forces N96, `=64` disables it,
+  CTAs stay resident per CU.  In the same high-row regime L2 switches to
+  N128: four adjacent N32 blocks, eight N16 tiles, two 16 KB LDS phases.
+  Both GEMMs divide 128 for these shapes.  `GC_MOE_HCU_NTILE=128` forces
+  N128 on both layers, `=96` forces N96 on L1 only, `=64` disables both,
   and `=32` restores the N32 kernel.
   The per-channel GEMM also splits K across four warps.  Inside each warp
   four consecutive K32 slices use separate accumulator fragments, forming a

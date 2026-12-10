@@ -65,9 +65,18 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         # N96 covers three adjacent N32 blocks.  Only L1 (2 * intermediate)
         # is divisible by 96 for these shapes, and the kernel wins only once
         # experts average at least 12 routed rows; below that N64 is better.
+        high_rows = n96 or ntile_env in ('96', '128')
         n96x = (ntile_env in ('auto', '96') and fused_l1 and sk_warps
-                and (n96 or ntile_env == '96')
+                and high_rows
                 and (intermediate % 48) == 0 and (hidden & 255) == 0)
+        # N128 covers four adjacent N32 blocks.  Both GEMMs divide 128 for
+        # these shapes; it is used for L2 in the high-row regime and for L1
+        # when forced with GC_MOE_HCU_NTILE=128.
+        n128_l2 = (ntile_env in ('auto', '128')
+                   and (high_rows or ntile_env == '128')
+                   and (hidden % 128) == 0 and (intermediate & 255) == 0)
+        n128_l1 = (ntile_env == '128' and fused_l1 and sk_warps
+                   and (intermediate % 64) == 0 and (hidden & 255) == 0)
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
             if fused_l1 and persist_kernel and fast_lds:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
@@ -75,10 +84,16 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             elif fused_l1 and persist_kernel and fast_direct:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
+            elif fused_l1 and sk_warps and n128_l1:
+                l1_gemm = lib.hcu_fp8_gemm_l1_n128x
+                l2_gemm = (lib.hcu_fp8_gemm_lds_n128x if n128_l2
+                           else (lib.hcu_fp8_gemm_lds_n64x if n64x
+                                 else lib.hcu_fp8_gemm_lds_sk4k4))
             elif fused_l1 and sk_warps and n96x:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n96
-                l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
-                           else lib.hcu_fp8_gemm_lds_sk4k4)
+                l2_gemm = (lib.hcu_fp8_gemm_lds_n128x if n128_l2
+                           else (lib.hcu_fp8_gemm_lds_n64x if n64x
+                                 else lib.hcu_fp8_gemm_lds_sk4k4))
             elif fused_l1 and sk_warps and n64x:
                 l1_gemm = lib.hcu_fp8_gemm_l1_n64x
                 l2_gemm = lib.hcu_fp8_gemm_lds_n64x
