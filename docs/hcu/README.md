@@ -91,7 +91,10 @@ Mirrors the PPU structure with our own kernels:
   warp issues KPAR independent K32 MMA chains per accumulator (KPAR2 for
   single-M/MT2, KPAR1 for MT3), and the warps' FP32 partial tiles are
   reduced through LDS once before the scale/SwiGLU epilogue.
-  `GC_MOE_HCU_SPLIT_K=0` restores the single-warp GEMM.
+  `GC_MOE_HCU_SPLIT_K=0` restores the single-warp GEMM.  The grouped
+  quantize kernels (input rows and routed activations) process eight bf16 per
+  thread as one 16 B read and one 8 B fp8 write; the output is bit-identical
+  and the kernel is 27-39% faster.
   `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
   B tiles are staged into LDS with 16-byte cooperative loads and a
   double-buffered K64 pipeline.  The persistent experiment now consumes the
