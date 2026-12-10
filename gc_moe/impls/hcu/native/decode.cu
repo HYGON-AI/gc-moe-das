@@ -43,14 +43,16 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
                                              uint8_t* out, float* scale,
                                              int rows, int hidden,
                                              const int64_t* ids,
-                                             int32_t* ids_all,
-                                             int32_t* ids_self, int rank,
+                                             int16_t* ids_all,
+                                             int16_t* ids_self, int rank,
                                              int id_count) {
     // Block 0 also stages the routed ids (one launch less); the other blocks
     // pass null pointers from the non-IPC callers.
     if (ids != nullptr && blockIdx.x == 0) {
+        // Expert ids never exceed 65535, so the peer-visible table is int16:
+        // half the bytes over the fabric and half the route-build read.
         for (int i = threadIdx.x; i < id_count; i += blockDim.x) {
-            const int32_t v = (int32_t)ids[i];
+            const int16_t v = (int16_t)ids[i];
             ids_all[i] = v;
             ids_self[rank * id_count + i] = v;
         }
@@ -829,7 +831,7 @@ extern "C" int hcu_quantize_rows_fp8_ids(
     hcu_quantize_rows_fp8_kernel<<<(rows + kRowsPerBlock - 1) / kRowsPerBlock,
                                    HCU_THREADS, 0, stream>>>(
         (const __hip_bfloat16*)x, (uint8_t*)out, (float*)scale, rows, hidden,
-        (const int64_t*)ids, (int32_t*)ids_all, (int32_t*)ids_self, rank,
+        (const int64_t*)ids, (int16_t*)ids_all, (int16_t*)ids_self, rank,
         tokens * topk);
     return (int)hipGetLastError();
 }
@@ -1073,7 +1075,8 @@ __global__ void hcu_wait_done_kernel(int* my_flags, int** peer_flags,
 // flag arrives: the seven waits overlap with the copies instead of running as
 // a separate barrier kernel.
 __global__ void hcu_publish_gather_ids_kernel(int* my_flags, int** peer_flags,
-                                              int* const* peer_ids, int* local,
+                                              int16_t* const* peer_ids,
+                                              int16_t* local,
                                               int rank, int ranks, int count,
                                               int epoch) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -1097,8 +1100,8 @@ extern "C" int hcu_publish_gather_ids(void* my_flags, void* peer_flags,
                                       hipStream_t stream) {
     if (ranks <= 0) return 0;
     hcu_publish_gather_ids_kernel<<<ranks, HCU_THREADS, 0, stream>>>(
-        (int*)my_flags, (int**)peer_flags, (int* const*)peer_ids, (int*)local,
-        rank, ranks, count, epoch);
+        (int*)my_flags, (int**)peer_flags, (int16_t* const*)peer_ids,
+        (int16_t*)local, rank, ranks, count, epoch);
     return (int)hipGetLastError();
 }
 
@@ -1112,7 +1115,7 @@ extern "C" int hcu_wait_done(void* my_flags, void* peer_flags, int rank,
 // Histogram, prefix scan and route emission run in one block: the whole table
 // is at most a few thousand entries, and merging removes two launches plus the
 // global round trips of the counts/cursor arrays.
-__global__ void hcu_route_build_kernel(const int* ids, int* counts,
+__global__ void hcu_route_build_kernel(const int16_t* ids, int* counts,
                                        int* offsets, int* route_src,
                                        int* route_token, int* route_slot,
                                        int rank, int e_local, int ranks,
@@ -1164,7 +1167,7 @@ extern "C" int hcu_route_build(const void* ids, void* counts, void* offsets,
     if (total <= 0) return 0;
     if (e_local > 512) return 2;   // shared histogram is sized for this
     hcu_route_build_kernel<<<1, 256, 0, stream>>>(
-        (const int*)ids, (int*)counts, (int*)offsets, (int*)route_src,
+        (const int16_t*)ids, (int*)counts, (int*)offsets, (int*)route_src,
         (int*)route_token, (int*)route_slot, rank, e_local, ranks, capacity,
         topk);
     return (int)hipGetLastError();
@@ -1214,7 +1217,7 @@ __global__ void hcu_scatter_contrib_kernel(__hip_bfloat16* const* peers,
 }
 
 __global__ void hcu_combine_owners_kernel(const __hip_bfloat16* contrib,
-                                          const int32_t* ids,
+                                          const int16_t* ids,
                                           const float* weights,
                                           __hip_bfloat16* out, int tokens,
                                           int topk, int hidden, int ranks,
@@ -1300,7 +1303,7 @@ extern "C" int hcu_combine_owners(const void* contrib, const void* ids,
     const int vecs = total >> 3;
     const int blocks = (vecs + HCU_THREADS - 1) / HCU_THREADS;
     hcu_combine_owners_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
-        (const __hip_bfloat16*)contrib, (const int32_t*)ids,
+        (const __hip_bfloat16*)contrib, (const int16_t*)ids,
         (const float*)weights,
         (__hip_bfloat16*)out, tokens, topk, hidden, ranks, local_experts,
         capacity);

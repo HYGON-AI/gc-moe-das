@@ -126,7 +126,7 @@ class HCUGCSymmBuffer:
             self._native_down = torch.empty(
                 (max_routes, hidden), dtype=torch.bfloat16, device=device)
             self._native_ids_g = torch.empty(
-                (ranks, capacity, num_topk), dtype=torch.int32, device=device)
+                (ranks, capacity, num_topk), dtype=torch.int16, device=device)
             self._native_route_counts = torch.empty(
                 (self.layout.local_experts,), dtype=torch.int32, device=device)
             self._native_route_offsets = torch.empty(

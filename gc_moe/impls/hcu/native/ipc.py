@@ -86,7 +86,9 @@ def setup(sym_buffer):
                         torch.bfloat16, device, pools)
     flags = _uncached(allocator, (2,), torch.int32, device, pools)
     flags.zero_()
-    ids_all = _uncached(allocator, (capacity, topk), torch.int32, device, pools)
+    # Expert ids fit in 16 bits (<= 65535 experts), so the gathered table is
+    # int16: half the dispatch metadata on the fabric and in the route build.
+    ids_all = _uncached(allocator, (capacity, topk), torch.int16, device, pools)
     peer_x, opened = _exchange(lib, x_all, ranks, rank, sym_buffer.group, device)
     peer_xs, o = _exchange(lib, xs_all, ranks, rank, sym_buffer.group, device)
     opened += o
