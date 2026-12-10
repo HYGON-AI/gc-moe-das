@@ -6,11 +6,10 @@
 // coalesced 1 KB 16-byte-vector stream; KPAR walks that block's K range
 // contiguously.  The two streams of a CTA are the two adjacent blocks.
 //
-// Compared with the N32 kernel this halves A traffic and the CTA count
-// while keeping 8 independent du_mma chains per warp (4 N16 tiles x KPAR2).
+// Eight independent du_mma chains per warp (4 N16 tiles x KPAR2).
 template <bool FUSE_L1, int WARPS, int KPAR>
 __global__ __launch_bounds__(64 * WARPS)
-void hcu_fp8_gemm_reg_n64x_kernel(
+void hcu_fp8_gemm_n64_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
@@ -181,14 +180,14 @@ void hcu_fp8_gemm_reg_n64x_kernel(
 }
 
 template <bool FUSE_L1, int WARPS, int KPAR>
-static int hcu_fp8_gemm_reg_n64x_launch(
+static int hcu_fp8_gemm_n64_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
         hipStream_t stream) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 63)) return 2;
     if (((k >> 5) % (WARPS * KPAR)) != 0) return 2;
     const dim3 grid(n / 64, experts);
-    hcu_fp8_gemm_reg_n64x_kernel<FUSE_L1, WARPS, KPAR>
+    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
@@ -201,15 +200,15 @@ static int hcu_fp8_gemm_reg_n64x_launch(
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n, float clamp,     \
             hipStream_t stream) {                                             \
-        return hcu_fp8_gemm_reg_n64x_launch<true, WARPS, KPAR>(                \
+        return hcu_fp8_gemm_n64_launch<true, WARPS, KPAR>(                \
             x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
     }                                                                         \
     extern "C" int hcu_fp8_gemm_lds_##NAME(                                   \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n,                  \
             hipStream_t stream) {                                             \
-        return hcu_fp8_gemm_reg_n64x_launch<false, WARPS, KPAR>(               \
+        return hcu_fp8_gemm_n64_launch<false, WARPS, KPAR>(               \
             x, xs, w, ws, off, out, e, k, n, 0.0f, stream);                   \
     }
 
-HCU_REG_N64_WRAP(n64x, 4, 2)
+HCU_REG_N64_WRAP(n64, 4, 2)

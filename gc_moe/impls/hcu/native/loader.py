@@ -91,10 +91,6 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_l1_part.restype = ctypes.c_int
     library.hcu_fp8_gemm_l1_fastd.argtypes = list(library.hcu_fp8_gemm_l1_lds.argtypes)
     library.hcu_fp8_gemm_l1_fastd.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n64.argtypes = list(library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n64.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n128.argtypes = list(library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n128.restype = ctypes.c_int
     library.hcu_fp8_gemm_l1_reg.argtypes = list(library.hcu_fp8_gemm_l1_lds.argtypes)
     library.hcu_fp8_gemm_l1_reg.restype = ctypes.c_int
     library.hcu_fp8_gemm_l1_reg_part.argtypes = list(
@@ -111,36 +107,36 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_lds_reg_fastd.restype = ctypes.c_int
     library.hcu_fp8_gemm_lds_reg.argtypes = list(library.hcu_fp8_gemm_lds.argtypes)
     library.hcu_fp8_gemm_lds_reg.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_sk4k4.argtypes = list(
+    library.hcu_fp8_gemm_l1_n32_sk.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_sk4k4.restype = ctypes.c_int
-    library.hcu_fp8_gemm_lds_sk4k4.argtypes = list(
+    library.hcu_fp8_gemm_l1_n32_sk.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n32_sk.argtypes = list(
         library.hcu_fp8_gemm_lds.argtypes)
-    library.hcu_fp8_gemm_lds_sk4k4.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n64x.argtypes = list(
+    library.hcu_fp8_gemm_lds_n32_sk.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_n64.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n64x.restype = ctypes.c_int
-    library.hcu_fp8_gemm_lds_n64x.argtypes = list(
+    library.hcu_fp8_gemm_l1_n64.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n64.argtypes = list(
         library.hcu_fp8_gemm_lds.argtypes)
-    library.hcu_fp8_gemm_lds_n64x.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n128x.argtypes = list(
+    library.hcu_fp8_gemm_lds_n64.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_n128.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n128x.restype = ctypes.c_int
-    library.hcu_fp8_gemm_lds_n128x.argtypes = list(
+    library.hcu_fp8_gemm_l1_n128.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n128.argtypes = list(
         library.hcu_fp8_gemm_lds.argtypes)
-    library.hcu_fp8_gemm_lds_n128x.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n128h.argtypes = list(
+    library.hcu_fp8_gemm_lds_n128.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_n128_mt2.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n128h.restype = ctypes.c_int
-    library.hcu_fp8_gemm_l1_n128h2.argtypes = list(
+    library.hcu_fp8_gemm_l1_n128_mt2.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n128_mt2.argtypes = list(
+        library.hcu_fp8_gemm_lds.argtypes)
+    library.hcu_fp8_gemm_lds_n128_mt2.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n128_mt3.argtypes = list(
+        library.hcu_fp8_gemm_lds.argtypes)
+    library.hcu_fp8_gemm_lds_n128_mt3.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_n128_hybrid.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
-    library.hcu_fp8_gemm_l1_n128h2.restype = ctypes.c_int
-    library.hcu_fp8_gemm_lds_n128m.argtypes = list(
-        library.hcu_fp8_gemm_lds.argtypes)
-    library.hcu_fp8_gemm_lds_n128m.restype = ctypes.c_int
-    library.hcu_fp8_gemm_lds_n128mt3.argtypes = list(
-        library.hcu_fp8_gemm_lds.argtypes)
-    library.hcu_fp8_gemm_lds_n128mt3.restype = ctypes.c_int
+    library.hcu_fp8_gemm_l1_n128_hybrid.restype = ctypes.c_int
     library.hcu_fp8_gemm_lds_static.argtypes = list(library.hcu_fp8_gemm_lds.argtypes)
     library.hcu_fp8_gemm_lds_static.restype = ctypes.c_int
     library.hcu_fp8_gemm_lds_fastd.argtypes = list(library.hcu_fp8_gemm_lds.argtypes)

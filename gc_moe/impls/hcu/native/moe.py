@@ -61,10 +61,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         # weights and needs N % 64 == 0 and K % 256 == 0 for both GEMMs.
         ntile_env = os.environ.get('GC_MOE_HCU_NTILE', 'auto')
         if ntile_env == '96':
-            # N96 is retired; the N128 hybrid supersedes it.
+            # Retired N96 maps to auto (N128 high-row path).
             ntile_env = 'auto'
-        n64x = (ntile_env != '32' and (hidden & 255) == 0
-                and (intermediate & 255) == 0)
+        n64_ok = (ntile_env != '32' and (hidden & 255) == 0
+                  and (intermediate & 255) == 0)
         # The high-row path uses N128 for both layers: four adjacent N32
         # blocks per CTA.  L1 also needs 2 * intermediate divisible by 128.
         # It activates once experts average at least 12 routed rows; below
@@ -91,27 +91,27 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
             elif fused_l1 and sk_warps and n128_l1:
                 if mtile == '3':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128h
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128_hybrid
                 elif mtile == '2':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128h2
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128_mt2
                 else:
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128x
+                    l1_gemm = lib.hcu_fp8_gemm_l1_n128
                 if n128_l2:
                     if mtile == '3':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128mt3
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt3
                     elif mtile == '2':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128m
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt2
                     else:
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128x
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128
                 else:
-                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64x if n64x
-                               else lib.hcu_fp8_gemm_lds_sk4k4)
-            elif fused_l1 and sk_warps and n64x:
-                l1_gemm = lib.hcu_fp8_gemm_l1_n64x
-                l2_gemm = lib.hcu_fp8_gemm_lds_n64x
+                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64 if n64_ok
+                               else lib.hcu_fp8_gemm_lds_n32_sk)
+            elif fused_l1 and sk_warps and n64_ok:
+                l1_gemm = lib.hcu_fp8_gemm_l1_n64
+                l2_gemm = lib.hcu_fp8_gemm_lds_n64
             elif fused_l1 and sk_warps:
-                l1_gemm = lib.hcu_fp8_gemm_l1_sk4k4
-                l2_gemm = lib.hcu_fp8_gemm_lds_sk4k4
+                l1_gemm = lib.hcu_fp8_gemm_l1_n32_sk
+                l2_gemm = lib.hcu_fp8_gemm_lds_n32_sk
             elif fused_l1:
                 l1_gemm = lib.hcu_fp8_gemm_l1_reg
                 l2_gemm = lib.hcu_fp8_gemm_lds_reg
@@ -133,11 +133,6 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             else:
                 l1_gemm = lib.hcu_fp8_gemm_l1
                 l2_gemm = gemm
-            w1_tile = os.environ.get('GC_MOE_HCU_W1_TILE')
-            if fused_l1 and w1_tile == '64':
-                l1_gemm = lib.hcu_fp8_gemm_l1_n64
-            elif fused_l1 and w1_tile == '128':
-                l1_gemm = lib.hcu_fp8_gemm_l1_n128
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up

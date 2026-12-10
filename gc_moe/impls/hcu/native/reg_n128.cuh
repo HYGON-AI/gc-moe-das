@@ -1,10 +1,15 @@
-// N128 L1 hybrid: per-expert MT2/MT3 grouping.
+// N128 register-direct FP8 GEMM on the pair-adjacent N32 packing.
 //
-// A CTA covers four adjacent N32 blocks (8 N16 tiles, 128 columns).  Groups
-// of three M tiles use the KPAR1 MT3 schedule (one B read for three tiles),
-// the trailing one/two-tile group keeps KPAR2 MT2.  This replaces the N96
-// high-row kernel and matches the L2 N128 layout.
-template <int WARPS, int PHASES, int KPAR, int MTMAX>
+// A CTA covers four consecutive N32 blocks (8 N16 tiles, 128 output
+// columns).  KPAR consecutive K32 slices use separate accumulators; the
+// K-split warps publish four tiles per LDS phase and reduce once.
+//
+// The same group body instantiates five schedules:
+//   single-M  (MTMAX=1, KPAR2)  L1 + L2
+//   MT2       (MTMAX=2, KPAR2)  L1 + L2
+//   MT3       (MTMAX=3, KPAR1)  L2
+//   hybrid    (3-tile MT3 groups + trailing MT2 groups)  L1
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX>
 __device__ __forceinline__ void hcu_n128_group(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
@@ -13,6 +18,8 @@ __device__ __forceinline__ void hcu_n128_group(
         int ktiles, int k_per, int k0, int64_t block_stride,
         int m0, int nm, float (*partial)[16 * 64],
         hcu_i32x4 res_a, hcu_i32x4 res_b) {
+    constexpr int TPP = 4;
+    constexpr int PART_COLS = TPP * 16;
     const int frag_row = lane & 0xf;
     const int frag_col = (lane >> 4) << 3;
 #if !HCU_BUF_LOAD
@@ -114,44 +121,72 @@ __device__ __forceinline__ void hcu_n128_group(
     for (int m = 0; m < MTMAX; ++m) {
         if (m < nm) {
             const int row0 = row00 + m * 16;
-            for (int ph = 0; ph < PHASES; ++ph) {
+            for (int ph = 0; ph < 2; ++ph) {
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const int t = ph * 4 + u;
+                for (int u = 0; u < TPP; ++u) {
+                    const int t = ph * TPP + u;
                     du_store_matrix_sync(partial[warp] + u * 16,
-                                         acc[0][m][t], 4 * 16, mem_row_major);
+                                         acc[0][m][t], PART_COLS,
+                                         mem_row_major);
                 }
                 hcu_workgroup_barrier();
 
-                const int mid_cols = N >> 1;
-                constexpr int kCols = 4 * 8;
-                for (int idx = warp * 64 + lane; idx < 16 * kCols;
-                     idx += 64 * WARPS) {
-                    const int r = idx / kCols;
-                    const int o = idx - r * kCols;
-                    const int u = o >> 3;
-                    const int cc = o & 7;
-                    const int tile = ph * 4 + u;
-                    const int row = row0 + r;
-                    if (row < end) {
-                        float gate = 0.0f;
-                        float up = 0.0f;
+                if constexpr (FUSE_L1) {
+                    const int mid_cols = N >> 1;
+                    constexpr int kCols = TPP * 8;
+                    for (int idx = warp * 64 + lane; idx < 16 * kCols;
+                         idx += 64 * WARPS) {
+                        const int r = idx / kCols;
+                        const int o = idx - r * kCols;
+                        const int u = o >> 3;
+                        const int cc = o & 7;
+                        const int t = ph * TPP + u;
+                        const int row = row0 + r;
+                        if (row < end) {
+                            float gate = 0.0f;
+                            float up = 0.0f;
 #pragma unroll
-                        for (int w2 = 0; w2 < WARPS; ++w2) {
-                            gate += partial[w2][r * 64 + u * 16 + cc];
-                            up += partial[w2][r * 64 + u * 16 + 8 + cc];
+                            for (int w2 = 0; w2 < WARPS; ++w2) {
+                                gate += partial[w2][r * PART_COLS +
+                                                    u * 16 + cc];
+                                up += partial[w2][r * PART_COLS +
+                                                  u * 16 + 8 + cc];
+                            }
+                            const float xs = x_scale[row];
+                            const int64_t sbase =
+                                (int64_t)e * N + g * 128 + t * 16;
+                            gate *= xs * w_scale[sbase + cc];
+                            up *= xs * w_scale[sbase + 8 + cc];
+                            gate = fminf(gate, clamp);
+                            up = fmaxf(-clamp, fminf(clamp, up));
+                            const float value =
+                                (gate / (1.0f + expf(-gate))) * up;
+                            out[(int64_t)row * mid_cols + g * 64 +
+                                t * 8 + cc] = __float2bfloat16(value);
                         }
-                        const float xs = x_scale[row];
-                        const int64_t sbase =
-                            (int64_t)e * N + g * 128 + tile * 16;
-                        gate *= xs * w_scale[sbase + cc];
-                        up *= xs * w_scale[sbase + 8 + cc];
-                        gate = fminf(gate, clamp);
-                        up = fmaxf(-clamp, fminf(clamp, up));
-                        const float value =
-                            (gate / (1.0f + expf(-gate))) * up;
-                        out[(int64_t)row * mid_cols + g * 64 +
-                            tile * 8 + cc] = __float2bfloat16(value);
+                    }
+                } else {
+                    constexpr int kCols = TPP * 16;
+                    for (int idx = warp * 64 + lane; idx < 16 * kCols;
+                         idx += 64 * WARPS) {
+                        const int r = idx / kCols;
+                        const int c = idx - r * kCols;
+                        const int u = c >> 4;
+                        const int cc = c & 15;
+                        const int row = row0 + r;
+                        if (row < end) {
+                            float value = 0.0f;
+#pragma unroll
+                            for (int w2 = 0; w2 < WARPS; ++w2)
+                                value += partial[w2][r * PART_COLS +
+                                                     u * 16 + cc];
+                            const int col =
+                                g * 128 + (ph * TPP + u) * 16 + cc;
+                            value *= x_scale[row] *
+                                     w_scale[(int64_t)e * N + col];
+                            out[(int64_t)row * N + col] =
+                                __float2bfloat16(value);
+                        }
                     }
                 }
                 hcu_workgroup_barrier();
@@ -160,14 +195,13 @@ __device__ __forceinline__ void hcu_n128_group(
     }
 }
 
-template <int WARPS, bool USE_MT3>
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID>
 __global__ __launch_bounds__(64 * WARPS)
-void hcu_fp8_gemm_reg_n128h_kernel(
+void hcu_fp8_gemm_n128_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
         int K, int N, float clamp) {
-    constexpr int PHASES = 2;
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -187,23 +221,23 @@ void hcu_fp8_gemm_reg_n128h_kernel(
 
     for (int m0 = 0; m0 < mtiles; ) {
         const int remaining = mtiles - m0;
-        if constexpr (USE_MT3) {
+        if constexpr (HYBRID) {
             if (remaining >= 3) {
-                hcu_n128_group<WARPS, PHASES, 1, 3>(
+                hcu_n128_group<FUSE_L1, WARPS, 1, 3>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0, 3,
                     partial, res_a, res_b);
                 m0 += 3;
             } else {
-                hcu_n128_group<WARPS, PHASES, 2, 2>(
+                hcu_n128_group<FUSE_L1, WARPS, 2, 2>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0,
                     remaining, partial, res_a, res_b);
                 m0 += remaining;
             }
         } else {
-            const int nm = (remaining < 2) ? remaining : 2;
-            hcu_n128_group<WARPS, PHASES, 2, 2>(
+            const int nm = (remaining < MTMAX) ? remaining : MTMAX;
+            hcu_n128_group<FUSE_L1, WARPS, KPAR, MTMAX>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
                 start, end, ktiles, k_per, k0, block_stride, m0, nm,
                 partial, res_a, res_b);
@@ -212,15 +246,16 @@ void hcu_fp8_gemm_reg_n128h_kernel(
     }
 }
 
-template <int WARPS, bool USE_MT3>
-static int hcu_fp8_gemm_reg_n128h_launch(
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID>
+static int hcu_fp8_gemm_n128_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
         hipStream_t stream) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 127)) return 2;
-    if (((k >> 5) % (WARPS * 2)) != 0) return 2;
+    constexpr int kNeed = HYBRID ? WARPS * 2 : WARPS * KPAR;
+    if (((k >> 5) % kNeed) != 0) return 2;
     const dim3 grid(n / 128, experts);
-    hcu_fp8_gemm_reg_n128h_kernel<WARPS, USE_MT3>
+    hcu_fp8_gemm_n128_kernel<FUSE_L1, WARPS, KPAR, MTMAX, HYBRID>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
@@ -228,14 +263,50 @@ static int hcu_fp8_gemm_reg_n128h_launch(
     return (int)hipGetLastError();
 }
 
-#define HCU_REG_N128H_WRAP(NAME, WARPS, USE_MT3)                              \
-    extern "C" int hcu_fp8_gemm_l1_##NAME(                                    \
-            const void* x, const void* xs, const void* w, const void* ws,     \
-            const void* off, void* out, int e, int k, int n, float clamp,     \
-            hipStream_t stream) {                                             \
-        return hcu_fp8_gemm_reg_n128h_launch<WARPS, USE_MT3>(                 \
-            x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
-    }
+extern "C" int hcu_fp8_gemm_l1_n128(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n, float clamp,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<true, 4, 2, 1, false>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream);
+}
 
-HCU_REG_N128H_WRAP(n128h, 4, true)
-HCU_REG_N128H_WRAP(n128h2, 4, false)
+extern "C" int hcu_fp8_gemm_lds_n128(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<false, 4, 2, 1, false>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
+}
+
+extern "C" int hcu_fp8_gemm_l1_n128_mt2(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n, float clamp,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<true, 4, 2, 2, false>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream);
+}
+
+extern "C" int hcu_fp8_gemm_lds_n128_mt2(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<false, 4, 2, 2, false>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
+}
+
+extern "C" int hcu_fp8_gemm_lds_n128_mt3(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<false, 4, 1, 3, false>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
+}
+
+extern "C" int hcu_fp8_gemm_l1_n128_hybrid(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n, float clamp,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<true, 4, 2, 2, true>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream);
+}
