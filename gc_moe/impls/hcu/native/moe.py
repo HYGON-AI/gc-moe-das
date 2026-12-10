@@ -406,24 +406,14 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
-    cursor = sym_buffer._native_route_cursor
-    counts.zero_()
-    _check(lib, lib.hcu_count_routes(
+    _check(lib, lib.hcu_route_build(
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ctypes.c_void_p(counts.data_ptr()),
-        rank, local_experts, ranks, tokens, topk, stream), 'count routes')
-    _check(lib, lib.hcu_prefix_offsets(
         ctypes.c_void_p(counts.data_ptr()),
         ctypes.c_void_p(offsets.data_ptr()),
-        ctypes.c_void_p(cursor.data_ptr()),
-        local_experts, stream), 'prefix offsets')
-    _check(lib, lib.hcu_build_routes(
-        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ctypes.c_void_p(cursor.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
-        rank, local_experts, ranks, tokens, topk, stream), 'build routes')
+        rank, local_experts, ranks, tokens, topk, stream), 'route build')
 
     _check(lib, lib.hcu_gather_rows_q(
         ctypes.c_void_p(state.peer_x.data_ptr()),

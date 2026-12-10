@@ -1053,11 +1053,14 @@ __device__ __forceinline__ void hcu_store_system(int* pointer, int value) {
 
 __global__ void hcu_publish_wait_kernel(int* my_flags, int** peer_flags,
                                         int rank, int ranks, int epoch) {
-    if (threadIdx.x != 0) return;
-    __threadfence_system();
-    hcu_store_system(my_flags + 0, epoch);
-    for (int peer = 0; peer < ranks; ++peer) {
-        if (peer == rank) continue;
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        hcu_store_system(my_flags + 0, epoch);
+    }
+    // One thread per peer: the seven system-scope polls overlap instead of
+    // serializing on the link round trip.
+    const int peer = threadIdx.x;
+    if (peer < ranks && peer != rank) {
         while (hcu_load_system(peer_flags[peer] + 0) < epoch) {
         }
     }
@@ -1065,11 +1068,12 @@ __global__ void hcu_publish_wait_kernel(int* my_flags, int** peer_flags,
 
 __global__ void hcu_wait_done_kernel(int* my_flags, int** peer_flags,
                                      int rank, int ranks, int epoch) {
-    if (threadIdx.x != 0) return;
-    __threadfence_system();
-    hcu_store_system(my_flags + 1, epoch);
-    for (int peer = 0; peer < ranks; ++peer) {
-        if (peer == rank) continue;
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        hcu_store_system(my_flags + 1, epoch);
+    }
+    const int peer = threadIdx.x;
+    if (peer < ranks && peer != rank) {
         while (hcu_load_system(peer_flags[peer] + 1) < epoch) {
         }
     }
@@ -1077,14 +1081,14 @@ __global__ void hcu_wait_done_kernel(int* my_flags, int** peer_flags,
 
 extern "C" int hcu_publish_wait(void* my_flags, void* peer_flags, int rank,
                                 int ranks, int epoch, hipStream_t stream) {
-    hcu_publish_wait_kernel<<<1, 1, 0, stream>>>(
+    hcu_publish_wait_kernel<<<1, ranks, 0, stream>>>(
         (int*)my_flags, (int**)peer_flags, rank, ranks, epoch);
     return (int)hipGetLastError();
 }
 
 extern "C" int hcu_wait_done(void* my_flags, void* peer_flags, int rank,
                              int ranks, int epoch, hipStream_t stream) {
-    hcu_wait_done_kernel<<<1, 1, 0, stream>>>(
+    hcu_wait_done_kernel<<<1, ranks, 0, stream>>>(
         (int*)my_flags, (int**)peer_flags, rank, ranks, epoch);
     return (int)hipGetLastError();
 }
@@ -1105,82 +1109,67 @@ extern "C" int hcu_gather_ids(void** peers, void* local, int ranks, int count,
     return (int)hipGetLastError();
 }
 
-__global__ void hcu_count_routes_kernel(const int* ids, int rank, int e_local,
-                                        int ranks, int capacity, int topk,
-                                        int* counts) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = ranks * capacity * topk;
-    if (idx >= total) return;
-    const int expert = ids[idx];
+// Histogram, prefix scan and route emission run in one block: the whole table
+// is at most a few thousand entries, and merging removes two launches plus the
+// global round trips of the counts/cursor arrays.
+__global__ void hcu_route_build_kernel(const int* ids, int* counts,
+                                       int* offsets, int* route_src,
+                                       int* route_token, int* route_slot,
+                                       int rank, int e_local, int ranks,
+                                       int capacity, int topk) {
+    __shared__ int hist[512];
+    const int tid = threadIdx.x;
     const int low = rank * e_local;
-    if (expert >= low && expert < low + e_local)
-        atomicAdd(&counts[expert - low], 1);
-}
-
-extern "C" int hcu_count_routes(const void* ids, void* counts, int rank,
-                                int e_local, int ranks, int capacity,
-                                int topk, hipStream_t stream) {
+    for (int e = tid; e < e_local; e += blockDim.x) hist[e] = 0;
+    __syncthreads();
     const int total = ranks * capacity * topk;
-    if (total <= 0) return 0;
-    hcu_count_routes_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        (const int*)ids, rank, e_local, ranks, capacity, topk, (int*)counts);
-    return (int)hipGetLastError();
-}
-
-__global__ void hcu_prefix_offsets_kernel(const int* counts, int* offsets,
-                                          int* cursor, int experts) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    int acc = 0;
-    for (int e = 0; e < experts; ++e) {
-        offsets[e] = acc;
-        cursor[e] = acc;
-        acc += counts[e];
+    for (int i = tid; i < total; i += blockDim.x) {
+        const int expert = ids[i];
+        if (expert >= low && expert < low + e_local)
+            atomicAdd(&hist[expert - low], 1);
     }
-    offsets[experts] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int e = 0; e < e_local; ++e) {
+            const int c = hist[e];
+            counts[e] = c;
+            offsets[e] = acc;
+            hist[e] = acc;
+            acc += c;
+        }
+        offsets[e_local] = acc;
+    }
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+        const int expert = ids[i];
+        if (expert < low || expert >= low + e_local) continue;
+        const int row = i / topk;
+        const int source = row / capacity;
+        const int token = row - source * capacity;
+        const int slot = i - row * topk;
+        const int pos = atomicAdd(&hist[expert - low], 1);
+        route_src[pos] = source;
+        route_token[pos] = token;
+        route_slot[pos] = slot;
+    }
 }
 
-extern "C" int hcu_prefix_offsets(const void* counts, void* offsets,
-                                  void* cursor, int experts,
-                                  hipStream_t stream) {
-    hcu_prefix_offsets_kernel<<<1, 1, 0, stream>>>(
-        (const int*)counts, (int*)offsets, (int*)cursor, experts);
-    return (int)hipGetLastError();
-}
-
-__global__ void hcu_build_routes_kernel(const int* ids, int* cursor,
-                                        int* route_src, int* route_token,
-                                        int* route_slot, int rank, int e_local,
-                                        int ranks, int capacity, int topk) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = ranks * capacity * topk;
-    if (idx >= total) return;
-    const int expert = ids[idx];
-    const int low = rank * e_local;
-    if (expert < low || expert >= low + e_local) return;
-    const int row = idx / topk;
-    const int source = row / capacity;
-    const int token = row - source * capacity;
-    const int slot = idx - row * topk;
-    const int pos = atomicAdd(&cursor[expert - low], 1);
-    route_src[pos] = source;
-    route_token[pos] = token;
-    route_slot[pos] = slot;
-}
-
-extern "C" int hcu_build_routes(const void* ids, void* cursor, void* route_src,
-                                void* route_token, void* route_slot, int rank,
-                                int e_local, int ranks, int capacity, int topk,
-                                hipStream_t stream) {
+extern "C" int hcu_route_build(const void* ids, void* counts, void* offsets,
+                               void* route_src, void* route_token,
+                               void* route_slot, int rank, int e_local,
+                               int ranks, int capacity, int topk,
+                               hipStream_t stream) {
     const int total = ranks * capacity * topk;
     if (total <= 0) return 0;
-    hcu_build_routes_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        (const int*)ids, (int*)cursor, (int*)route_src, (int*)route_token,
-        (int*)route_slot, rank, e_local, ranks, capacity, topk);
+    if (e_local > 512) return 2;   // shared histogram is sized for this
+    hcu_route_build_kernel<<<1, 256, 0, stream>>>(
+        (const int*)ids, (int*)counts, (int*)offsets, (int*)route_src,
+        (int*)route_token, (int*)route_slot, rank, e_local, ranks, capacity,
+        topk);
     return (int)hipGetLastError();
 }
 
-// The source rank quantizes its block once (per-row max), so the gather is a
-// plain fp8 + scale copy: half the bytes and no repeated max reduction.
 __global__ void hcu_gather_rows_q_kernel(const uint8_t* const* peers,
                                          const float* const* peer_scale,
                                          const int32_t* route_src,
