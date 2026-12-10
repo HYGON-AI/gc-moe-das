@@ -85,13 +85,13 @@ Mirrors the PPU structure with our own kernels:
   the kernels are LDS-bound, and the measured end-to-end effect is within
   noise.  The N128 L1 hybrid drains with a full `vmcnt(0)` because partial
   manual waits interact badly with interleaved MT2/MT3 groups.
-  The per-channel GEMM also splits K across four warps.  Inside each warp
-  four consecutive K32 slices use separate accumulator fragments, forming a
-  16x16x128 warp tile with eight independent du_mma instructions (four K
-  slices x two N16 tiles) issued back-to-back.  The four register partials
-  are summed, the warps' FP32 16x32 tiles are reduced through LDS, and the
-  scale/SwiGLU epilogue runs once.  `GC_MOE_HCU_SPLIT_K=0` restores the
-  single-warp GEMM.
+  The per-channel GEMM splits K across four warps.  L1 gives each warp one
+  contiguous K range; L2 interleaves K in `warps * KPAR` groups so the
+  concurrent loads of the four warps form one compact HBM window.  Each
+  warp issues KPAR independent K32 MMA chains per accumulator (KPAR2 for
+  single-M/MT2, KPAR1 for MT3), and the warps' FP32 partial tiles are
+  reduced through LDS once before the scale/SwiGLU epilogue.
+  `GC_MOE_HCU_SPLIT_K=0` restores the single-warp GEMM.
   `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
   B tiles are staged into LDS with 16-byte cooperative loads and a
   double-buffered K64 pipeline.  The persistent experiment now consumes the

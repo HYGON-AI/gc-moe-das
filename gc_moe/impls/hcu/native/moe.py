@@ -98,7 +98,7 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                     l1_gemm = lib.hcu_fp8_gemm_l1_n128
                 if n128_l2:
                     if mtile == '3':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt3
+                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt3i
                     elif mtile == '2':
                         l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt2
                     else:

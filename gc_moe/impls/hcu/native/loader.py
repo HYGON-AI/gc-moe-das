@@ -134,6 +134,9 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_fp8_gemm_lds_n128_mt3.argtypes = list(
         library.hcu_fp8_gemm_lds.argtypes)
     library.hcu_fp8_gemm_lds_n128_mt3.restype = ctypes.c_int
+    library.hcu_fp8_gemm_lds_n128_mt3i.argtypes = list(
+        library.hcu_fp8_gemm_lds.argtypes)
+    library.hcu_fp8_gemm_lds_n128_mt3i.restype = ctypes.c_int
     library.hcu_fp8_gemm_l1_n128_hybrid.argtypes = list(
         library.hcu_fp8_gemm_l1_lds.argtypes)
     library.hcu_fp8_gemm_l1_n128_hybrid.restype = ctypes.c_int

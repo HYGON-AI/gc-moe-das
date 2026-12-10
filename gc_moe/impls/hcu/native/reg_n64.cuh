@@ -28,8 +28,12 @@ void hcu_fp8_gemm_n64_kernel(
     const int nt32 = N >> 5;
 #endif
     const int ktiles = K >> 5;
-    const int k_per = ktiles / WARPS;
-    const int k0 = warp * k_per;
+    // L2 interleaves the four warps in WARPS*KPAR groups so the concurrent
+    // reads form one compact HBM window; L1 keeps contiguous K ranges.
+    constexpr bool KINTER = !FUSE_L1;
+    const int kiters = ktiles / (WARPS * KPAR);
+    const int kbase0 = KINTER ? warp * KPAR : warp * (ktiles / WARPS);
+    constexpr int kstep = KINTER ? WARPS * KPAR : KPAR;
 #if HCU_BUF_LOAD
     const hcu_i32x4 res_a = hcu_make_buffer(x);
     const hcu_i32x4 res_b =
@@ -44,7 +48,8 @@ void hcu_fp8_gemm_n64_kernel(
         const int row0 = start + (m0 << 4);
         DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][4]{};
 
-        for (int i = 0; i < k_per; i += KPAR) {
+        int kbase = kbase0;
+        for (int kg = 0; kg < kiters; ++kg, kbase += kstep) {
             uint4 b[KPAR][2];
             uint2 a[KPAR];
 #if HCU_BUF_LOAD
@@ -54,7 +59,7 @@ void hcu_fp8_gemm_n64_kernel(
             for (int j = 0; j < KPAR; ++j) {
                 int row = row0 + frag_row;
                 if (row >= end) row = end - 1;
-                const int kt = k0 + i + j;
+                const int kt = kbase + j;
                 const uint32_t aoff =
                     (uint32_t)((int64_t)row * K + kt * 32 + frag_col);
                 const uint32_t boff = blk0 + (uint32_t)(kt * 1024) +
@@ -68,7 +73,7 @@ void hcu_fp8_gemm_n64_kernel(
             for (int j = 0; j < KPAR; ++j) {
                 int row = row0 + frag_row;
                 if (row >= end) row = end - 1;
-                const int kt = k0 + i + j;
+                const int kt = kbase + j;
                 a[j] = *reinterpret_cast<const uint2*>(
                     x + (int64_t)row * K + kt * 32 + frag_col);
                 const int64_t base0 =
