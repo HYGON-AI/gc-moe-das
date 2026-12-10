@@ -55,16 +55,18 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
             ids_self[rank * id_count + i] = v;
         }
     }
-    const int row = blockIdx.x;
+    // One wave (64 lanes) per row: the row max is a shuffle butterfly, so the
+    // kernel needs no shared memory and no barriers at all.
+    const int lane = threadIdx.x & 63;
+    const int rows_per_block = blockDim.x >> 6;
+    const int row = blockIdx.x * rows_per_block + (threadIdx.x >> 6);
     if (row >= rows) return;
-    const int tid = threadIdx.x;
     const int vecs = hidden >> 3;
     const uint4* src =
         reinterpret_cast<const uint4*>(x + (int64_t)row * hidden);
-    __shared__ float smem[HCU_THREADS];
 
     float local = 0.0f;
-    for (int i = tid; i < vecs; i += blockDim.x) {
+    for (int i = lane; i < vecs; i += 64) {
         const uint4 v = src[i];
         const __hip_bfloat162* p =
             reinterpret_cast<const __hip_bfloat162*>(&v);
@@ -74,18 +76,14 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
             local = fmaxf(local, fmaxf(fabsf(f.x), fabsf(f.y)));
         }
     }
-    smem[tid] = local;
-    hcu_workgroup_barrier();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
-        hcu_workgroup_barrier();
-    }
-    const float s = (float)((double)fmaxf(smem[0], 1e-10f) / 448.0);
-    if (tid == 0) scale[row] = s;
-    hcu_workgroup_barrier();
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1)
+        local = fmaxf(local, __shfl_xor(local, off));
+    const float s = (float)((double)fmaxf(local, 1e-10f) / 448.0);
+    if (lane == 0) scale[row] = s;
 
     uint2* dst = reinterpret_cast<uint2*>(out + (int64_t)row * hidden);
-    for (int i = tid; i < vecs; i += blockDim.x) {
+    for (int i = lane; i < vecs; i += 64) {
         const uint4 v = src[i];
         const __hip_bfloat162* p =
             reinterpret_cast<const __hip_bfloat162*>(&v);
@@ -813,7 +811,9 @@ extern "C" int hcu_quantize_rows_fp8(const void* x, void* out, void* scale,
                                      int rows, int hidden, hipStream_t stream) {
     if (rows <= 0) return 0;
     if (hidden & 7) return 2;
-    hcu_quantize_rows_fp8_kernel<<<rows, HCU_THREADS, 0, stream>>>(
+    constexpr int kRowsPerBlock = HCU_THREADS / 64;
+    hcu_quantize_rows_fp8_kernel<<<(rows + kRowsPerBlock - 1) / kRowsPerBlock,
+                                   HCU_THREADS, 0, stream>>>(
         (const __hip_bfloat16*)x, (uint8_t*)out, (float*)scale, rows, hidden,
         nullptr, nullptr, nullptr, 0, 0);
     return (int)hipGetLastError();
@@ -825,7 +825,9 @@ extern "C" int hcu_quantize_rows_fp8_ids(
         int topk, hipStream_t stream) {
     if (rows <= 0) return 0;
     if (hidden & 7) return 2;
-    hcu_quantize_rows_fp8_kernel<<<rows, HCU_THREADS, 0, stream>>>(
+    constexpr int kRowsPerBlock = HCU_THREADS / 64;
+    hcu_quantize_rows_fp8_kernel<<<(rows + kRowsPerBlock - 1) / kRowsPerBlock,
+                                   HCU_THREADS, 0, stream>>>(
         (const __hip_bfloat16*)x, (uint8_t*)out, (float*)scale, rows, hidden,
         (const int64_t*)ids, (int32_t*)ids_all, (int32_t*)ids_self, rank,
         tokens * topk);
