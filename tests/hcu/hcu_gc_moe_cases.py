@@ -256,7 +256,8 @@ def check(args, group, *, routed_precision, shared):
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
         packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                          (codes2, scales2))
+                                          (codes2, scales2),
+                                         capacity=args.capacity)
     if local_experts == 1 and not grouped:
         # Exercise the public transform on the cheap smoke geometry.
         public = transform_weights_for_gc_moe_hcu(*routed)

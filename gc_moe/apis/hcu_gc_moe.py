@@ -42,9 +42,21 @@ def _routed_weight(pair, experts, n, k, device, backend):
             raise ValueError('native routed weights need FP8 bytes')
         check_tensor(packed, (experts, n, k), packed.dtype, device)
     else:
-        if packed.dtype not in (torch.int8, torch.uint8):
-            raise ValueError('DeepGEMM routed weights need packed int8/uint8 bytes')
-        check_tensor(packed, (experts, n, k // 2), packed.dtype, device)
+        # DeepGEMM owns the byte layout: W4A8 packs two nibbles per byte
+        # ([E, N, K/2]) while the FP8 (W8A8) pack keeps one byte per element in
+        # a 7-D pair32 tensor, so check the dtype class and the element count
+        # instead of the exact shape.
+        if packed.dtype not in (torch.int8, torch.uint8,
+                                torch.float8_e4m3fn):
+            raise ValueError(
+                'DeepGEMM routed weights need one-byte packed weights')
+        if packed.numel() not in (experts * n * k // 2, experts * n * k):
+            raise ValueError(
+                f'DeepGEMM routed weight holds {packed.numel()} bytes, '
+                f'expected {experts * n * k // 2} (W4A8) or '
+                f'{experts * n * k} (W8A8)')
+        if packed.device != device:
+            raise ValueError(f'weight must be on {device}, got {packed.device}')
     if scale.ndim == 2:
         check_tensor(scale, (experts, n), torch.float32, device)
     elif scale.ndim == 3:

@@ -163,7 +163,20 @@ def mxfp4_to_u4_pair(pair, *, chunk_experts: int = 1):
     return _mxfp4_pair_to_u4(pair, chunk_experts=chunk_experts)
 
 
-def pack_hcu_weights_from_u4(l1_pair, l2_pair):
+def _u4_pair_to_bf16(pair, chunk=4):
+    """Dequantise a ``(signed INT4 codes, per-channel scale)`` pair to BF16."""
+    codes, scales = pair
+    e, n, k = codes.shape
+    out = torch.empty((e, n, k), dtype=torch.bfloat16, device=codes.device)
+    for start in range(0, e, chunk):
+        stop = min(start + chunk, e)
+        out[start:stop] = (sign_extend_u4(codes[start:stop]).float()
+                           * scales[start:stop].unsqueeze(-1)).to(
+                               torch.bfloat16)
+    return out
+
+
+def pack_hcu_weights_from_u4(l1_pair, l2_pair, capacity=None):
     """Pack signed INT4 ``[E, N, K]`` codes and FP32 channel scales.
 
     DeepGEMM uses HIPC N32; the native FP8 path requantizes to per-channel
@@ -171,6 +184,13 @@ def pack_hcu_weights_from_u4(l1_pair, l2_pair):
     """
     if selected_backend() == 'deepgemm':
         from ..impls.hcu import mega
+        if mega.weight_mode() == 'w8a8':
+            # DeepGEMM's FP8 path quantises plain weights itself, so hand it
+            # the dequantised MXFP4 source: the weights then land on the same
+            # per-channel FP8 grid the native backend uses.
+            return mega.transform_weights(_u4_pair_to_bf16(l1_pair),
+                                          _u4_pair_to_bf16(l2_pair),
+                                          capacity=capacity)
         return mega.transform_weights(l1_pair, l2_pair)
     return pack_fp8_weights_from_u4(l1_pair, l2_pair)
 
