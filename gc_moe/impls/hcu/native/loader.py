@@ -97,6 +97,23 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_gemm_l2_n32_sk.argtypes = list(
         library.hcu_gemm_l2.argtypes)
     library.hcu_gemm_l2_n32_sk.restype = ctypes.c_int
+    library.hcu_gemm_l1_n64_mxfp4.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+    library.hcu_gemm_l1_n64_mxfp4.restype = ctypes.c_int
+    library.hcu_gemm_l2_n64_mxfp4.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    library.hcu_gemm_l2_n64_mxfp4.restype = ctypes.c_int
+    library.hcu_gemm_l2_n64_mxfp4_scatter.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int]
+    library.hcu_gemm_l2_n64_mxfp4_scatter.restype = ctypes.c_int
     library.hcu_gemm_l1_n64.argtypes = list(
         library.hcu_gemm_l1_lds.argtypes)
     library.hcu_gemm_l1_n64.restype = ctypes.c_int

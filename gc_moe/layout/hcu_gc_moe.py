@@ -176,6 +176,97 @@ def _u4_pair_to_bf16(pair, chunk=4):
     return out
 
 
+def mxfp4_enabled() -> bool:
+    """Whether the native backend keeps the routed weights in MXFP4 form."""
+    return os.environ.get('GC_MOE_HCU_MXFP4') == '1'
+
+
+def _gate_up_perm(n, gran):
+    """Row permutation of the L1 gate/up interleave, applied to every per-N
+    array (codes, exponents, channel scales) so they stay in step."""
+    half = n // 2
+    idx = torch.arange(n)
+    gate = idx[:half].view(half // gran, gran)
+    up = idx[half:].view(half // gran, gran)
+    return torch.stack((gate, up), dim=1).reshape(n)
+
+
+def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
+    """MXFP4 ``(nibble pairs [N, K/2], UE8M0 [N, K/32])`` -> the three tensors
+    the N64 kernel consumes.
+
+    Returns ``(nibbles in register-direct order, exponent shifts [K/32, N],
+    per-channel fp32 scale)``.  The shift is ``(e - 127) - p`` where ``p`` is
+    the smallest block exponent in that output channel, so every shift lands in
+    [0, 6] and the kernel's byte-wise add cannot carry; the channel scale is
+    ``2^p`` and puts the magnitude back in the epilogue.
+    """
+    n, k_half = weight.shape
+    k = 2 * k_half
+    codes = torch.empty((n, k), dtype=torch.uint8, device=weight.device)
+    codes[:, 0::2] = weight & 0x0F
+    codes[:, 1::2] = weight >> 4
+
+    raw = block_scale.to(torch.int16) - 127          # [N, K/32]
+    pmin = raw.min(dim=-1, keepdim=True).values      # [N, 1]
+    shift = raw - pmin
+    if int(shift.max()) > 6:
+        raise ValueError('MXFP4 block exponents of one channel span more than '
+                         '64x; this layout needs the shift in [0, 6]')
+    channel_scale = torch.exp2(pmin.squeeze(-1).to(torch.float32))  # [N]
+
+    if interleave_perm is not None:
+        codes = codes[interleave_perm]
+        shift = shift[interleave_perm]
+        channel_scale = channel_scale[interleave_perm]
+
+    tiled = _tile_fp8_weight_reg(codes, n, k)        # (N/32, 2, 16, K/32, 4, 8)
+    flat = tiled.reshape(n // 32, 2, 16, k // 32, 32)
+    nibbles = (flat[..., 0::2] | (flat[..., 1::2] << 4)).contiguous()
+    return nibbles, shift.permute(1, 0).contiguous().to(torch.uint8), \
+        channel_scale.contiguous()
+
+
+def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
+    """Pack the routed weights for the MXFP4 native path.
+
+    ``l1_pair``/``l2_pair`` are the API-level ``(uint8 packed nibbles
+    [E, N, K/2], uint8 UE8M0 [E, N, K/32])`` MXFP4 pairs, so the weights keep
+    the block scales the source produced instead of being requantised to FP8.
+    """
+    experts = l1_pair[0].shape[0]
+    intermediate = l2_pair[0].shape[-1] * 2   # stored nibbles are K/2
+    rows = l1_pair[0].shape[1]
+    hidden = l1_pair[0].shape[-1] * 2
+    perm = (_gate_up_perm(rows, 8) if experts >= 8 else
+            _gate_up_perm(rows, 16))
+    perm = perm.to(l1_pair[0].device)
+
+    w1 = torch.empty((experts, rows // 32, 2, 16, hidden // 32, 16),
+                     dtype=torch.uint8, device=l1_pair[0].device)
+    w1_s = torch.empty((experts, rows), dtype=torch.float32,
+                       device=l1_pair[0].device)
+    w1_x = torch.empty((experts, hidden // 32, rows), dtype=torch.uint8,
+                       device=l1_pair[0].device)
+    w2 = torch.empty((experts, hidden // 32, 2, 16, intermediate // 32, 16),
+                     dtype=torch.uint8, device=l2_pair[0].device)
+    w2_s = torch.empty((experts, hidden), dtype=torch.float32,
+                       device=l2_pair[0].device)
+    w2_x = torch.empty((experts, intermediate // 32, hidden), dtype=torch.uint8,
+                       device=l2_pair[0].device)
+    for e in range(experts):
+        nib, sh, sc = _pack_mxfp4_matrix(l1_pair[0][e], l1_pair[1][e], perm)
+        w1[e].copy_(nib)
+        w1_x[e].copy_(sh)
+        w1_s[e].copy_(sc)
+        nib, sh, sc = _pack_mxfp4_matrix(l2_pair[0][e], l2_pair[1][e])
+        w2[e].copy_(nib)
+        w2_x[e].copy_(sh)
+        w2_s[e].copy_(sc)
+    return ((w1.view(experts, rows, hidden // 2), w1_x, w1_s),
+            (w2.view(experts, hidden, intermediate // 2), w2_x, w2_s))
+
+
 def pack_hcu_weights_from_u4(l1_pair, l2_pair, capacity=None):
     """Pack signed INT4 ``[E, N, K]`` codes and FP32 channel scales.
 

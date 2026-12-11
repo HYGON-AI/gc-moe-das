@@ -18,6 +18,9 @@ from gc_moe import (
 )
 from gc_moe.layout.hcu_gc_moe import (
     mxfp4_to_u4_pair,
+    dequantize_mxfp4,
+    mxfp4_enabled,
+    pack_hcu_weights_from_mxfp4,
     pack_hcu_weights_from_u4,
     quantize_fp8_grouped,
     sign_extend_u4,
@@ -173,7 +176,7 @@ def reference_routed_grouped(tokens, x, ids, weights, w1_tiled, s1,
 
 
 def reference_routed(tokens, x, ids, weights, codes1, scales1, codes2, scales2, *,
-                     rank, local_experts, intermediate, clamp):
+                     rank, local_experts, intermediate, clamp, mxfp4=None):
     hidden = x.size(1)
     if tokens == 0:
         return torch.empty((0, hidden), dtype=torch.bfloat16, device=x.device)
@@ -189,7 +192,14 @@ def reference_routed(tokens, x, ids, weights, codes1, scales1, codes2, scales2, 
         if not bool(mask.any()):
             continue
         rows = flat_t[mask]
-        w1 = sign_extend_u4(codes1[e]).float() * scales1[e].unsqueeze(1)
+        if mxfp4 is not None:
+            # The native MXFP4 path keeps the source block scales, so the
+            # reference has to use the same weights instead of the per-channel
+            # INT4 requantisation.
+            w1 = dequantize_mxfp4(mxfp4[0][0][e:e + 1],
+                                  mxfp4[0][1][e:e + 1])[0]
+        else:
+            w1 = sign_extend_u4(codes1[e]).float() * scales1[e].unsqueeze(1)
         gate_up = (xd[rows] @ w1.T).to(torch.bfloat16).float()
         gate, up = gate_up[:, :intermediate], gate_up[:, intermediate:]
         gate = gate.clamp_max(clamp)
@@ -197,7 +207,11 @@ def reference_routed(tokens, x, ids, weights, codes1, scales1, codes2, scales2, 
         act = (gate * torch.sigmoid(gate)) * up
         aq, asc = quantize_int8_activation(act.bfloat16())
         ad = aq.float() * asc
-        w2 = sign_extend_u4(codes2[e]).float() * scales2[e].unsqueeze(1)
+        if mxfp4 is not None:
+            w2 = dequantize_mxfp4(mxfp4[1][0][e:e + 1],
+                                  mxfp4[1][1][e:e + 1])[0]
+        else:
+            w2 = sign_extend_u4(codes2[e]).float() * scales2[e].unsqueeze(1)
         down = (ad @ w2.T).to(torch.bfloat16)
         out.index_add_(0, rows, down.float() * flat_w[mask].unsqueeze(1))
     return out.to(torch.bfloat16)
@@ -253,12 +267,16 @@ def check(args, group, *, routed_precision, shared):
         packed = _grouped_pack(routed, grouped)
         codes1 = scales1 = codes2 = scales2 = None
     else:
+        # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                          (codes2, scales2),
-                                         capacity=args.capacity)
-    if local_experts == 1 and not grouped:
+        if mxfp4_enabled():
+            packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
+        else:
+            packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                              (codes2, scales2),
+                                              capacity=args.capacity)
+    if local_experts == 1 and not grouped and not mxfp4_enabled():
         # Exercise the public transform on the cheap smoke geometry.
         public = transform_weights_for_gc_moe_hcu(*routed)
         if not all(torch.equal(a, b) for left, right in zip(public, packed)
@@ -305,6 +323,7 @@ def check(args, group, *, routed_precision, shared):
             else:
                 expected = reference_routed(
                     tokens, x, ids, weights, codes1, scales1, codes2, scales2,
+            mxfp4=(routed if mxfp4_enabled() else None),
                     rank=rank, local_experts=local_experts,
                     intermediate=intermediate, clamp=args.clamp)
             if shared:

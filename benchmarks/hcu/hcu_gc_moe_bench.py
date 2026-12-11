@@ -57,11 +57,15 @@ def main(*, routed_precision, shared=False):
             raise ValueError('grouped FP8 routed weights need the native backend')
         packed = _grouped_pack(routed, grouped)
     else:
+        # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                          (codes2, scales2),
-                                         capacity=args.capacity)
+        if mxfp4_enabled():
+            packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
+        else:
+            packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                              (codes2, scales2),
+                                              capacity=args.capacity)
     workspace = get_symm_buffer_for_gc_moe_hcu(
         group, num_experts, args.capacity, topk, hidden, intermediate,
         num_shared_experts=int(shared), shared_fp8_fp8_ptpc=shared,

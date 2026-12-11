@@ -33,9 +33,23 @@ def get_symm_buffer_for_gc_moe_hcu(*args, **kwargs):
 
 
 def _routed_weight(pair, experts, n, k, device, backend):
-    if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+    if (not isinstance(pair, (tuple, list)) or len(pair) not in (2, 3)
             or any(not isinstance(tensor, torch.Tensor) for tensor in pair)):
-        raise ValueError('expected (packed weight, scale) pairs')
+        raise ValueError('expected (packed weight, scale) or '
+                         '(nibbles, exponent shifts, scale)')
+    if len(pair) == 3:
+        # MXFP4 native layout: nibble stream, per K32 exponent shifts and a
+        # per-channel power-of-two scale.
+        nibbles, expo, scale = pair
+        if backend != 'native':
+            raise ValueError('MXFP4 routed weights need the native backend')
+        if nibbles.dtype != torch.uint8 or expo.dtype != torch.uint8:
+            raise ValueError('MXFP4 weights need uint8 nibbles and exponents')
+        if nibbles.numel() != experts * n * k // 2:
+            raise ValueError(f'MXFP4 nibble stream holds {nibbles.numel()} '
+                             f'bytes, expected {experts * n * k // 2}')
+        check_tensor(scale, (experts, n), torch.float32, device)
+        return nibbles, expo, scale
     packed, scale = pair
     if backend == 'native':
         if packed.dtype not in (torch.uint8, torch.float8_e4m3fn):

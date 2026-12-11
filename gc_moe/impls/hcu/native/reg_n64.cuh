@@ -7,7 +7,8 @@
 // contiguously.  The two streams of a CTA are the two adjacent blocks.
 //
 // Eight independent du_mma chains per warp (4 N16 tiles x KPAR2).
-template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false>
+template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false,
+          bool MXFP4 = false>
 __global__ __launch_bounds__(64 * WARPS)
 void hcu_fp8_gemm_n64_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
@@ -18,7 +19,9 @@ void hcu_fp8_gemm_n64_kernel(
         // source rank's contribution buffer instead of the local route buffer.
         __hip_bfloat16* const* peers, const int32_t* route_src,
         const int32_t* route_token, const int32_t* route_slot,
-        int owner, int capacity, int topk) {
+        int owner, int capacity, int topk,
+        // Used only when MXFP4: per (K32 block, output column) exponent shift.
+        const unsigned char* w_expo) {
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -87,8 +90,23 @@ void hcu_fp8_gemm_n64_kernel(
                 const int64_t base1 =
                     ((((int64_t)e * nt32 + ((g << 1) | 1)) * ktiles + kt) *
                      64 + lane) * 16;
-                b[j][0] = *reinterpret_cast<const uint4*>(w + base0);
-                b[j][1] = *reinterpret_cast<const uint4*>(w + base1);
+                if constexpr (MXFP4) {
+                    // The nibble array is the FP8 element order with element
+                    // pairs packed, so a lane's 16 elements are 8 bytes.
+                    const unsigned char* nb =
+                        reinterpret_cast<const unsigned char*>(w);
+                    const int64_t xbase =
+                        ((int64_t)e * ktiles + kt) * N + g * 64 + (lane & 15);
+                    b[j][0] = hcu_fp4x16_to_fp8x16(
+                        *reinterpret_cast<const uint2*>(nb + (base0 >> 1)),
+                        (int)w_expo[xbase], (int)w_expo[xbase + 16]);
+                    b[j][1] = hcu_fp4x16_to_fp8x16(
+                        *reinterpret_cast<const uint2*>(nb + (base1 >> 1)),
+                        (int)w_expo[xbase + 32], (int)w_expo[xbase + 48]);
+                } else {
+                    b[j][0] = *reinterpret_cast<const uint4*>(w + base0);
+                    b[j][1] = *reinterpret_cast<const uint4*>(w + base1);
+                }
             }
 #endif
 #pragma unroll
@@ -199,7 +217,8 @@ void hcu_fp8_gemm_n64_kernel(
     }
 }
 
-template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false>
+template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false,
+          bool MXFP4 = false>
 static int hcu_fp8_gemm_n64_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
@@ -208,16 +227,20 @@ static int hcu_fp8_gemm_n64_launch(
         const int32_t* route_src = nullptr,
         const int32_t* route_token = nullptr,
         const int32_t* route_slot = nullptr, int owner = 0, int capacity = 0,
-        int topk = 0) {
+        int topk = 0, const unsigned char* w_expo = nullptr) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 63)) return 2;
     if (((k >> 5) % (WARPS * KPAR)) != 0) return 2;
+#if HCU_BUF_LOAD
+    if constexpr (MXFP4) return 2;   // MUBUF weight loads are FP8 only
+#endif
     const dim3 grid(n / 64, experts);
-    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER>
+    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER, MXFP4>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
             (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp,
-            peers, route_src, route_token, route_slot, owner, capacity, topk);
+            peers, route_src, route_token, route_slot, owner, capacity, topk,
+            w_expo);
     return (int)hipGetLastError();
 }
 
@@ -252,4 +275,40 @@ extern "C" int hcu_gemm_l2_n64_scatter(
         (__hip_bfloat16* const*)peers, (const int32_t*)route_src,
         (const int32_t*)route_token, (const int32_t*)route_slot, owner,
         capacity, topk);
+}
+
+// MXFP4 entries: the weight pointer is a nibble stream (half the bytes) and
+// ``wx`` carries the per (K32 block, output column) exponent shifts.  Order:
+// (x, x_scale, weight nibbles, exponent shifts, channel scale, offsets, out).
+extern "C" int hcu_gemm_l1_n64_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        float clamp, hipStream_t stream) {
+    return hcu_fp8_gemm_n64_launch<true, 4, 2, false, true>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream,
+        nullptr, nullptr, nullptr, nullptr, 0, 0, 0,
+        (const unsigned char*)wx);
+}
+
+extern "C" int hcu_gemm_l2_n64_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n64_launch<false, 4, 2, false, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream,
+        nullptr, nullptr, nullptr, nullptr, 0, 0, 0,
+        (const unsigned char*)wx);
+}
+
+extern "C" int hcu_gemm_l2_n64_mxfp4_scatter(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        hipStream_t stream, void* peers, const void* route_src,
+        const void* route_token, const void* route_slot, int owner,
+        int capacity, int topk) {
+    return hcu_fp8_gemm_n64_launch<false, 4, 2, true, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream,
+        (__hip_bfloat16* const*)peers, (const int32_t*)route_src,
+        (const int32_t*)route_token, (const int32_t*)route_slot, owner,
+        capacity, topk, (const unsigned char*)wx);
 }

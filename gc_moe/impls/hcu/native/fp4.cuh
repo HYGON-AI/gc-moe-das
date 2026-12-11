@@ -96,3 +96,15 @@ __device__ __forceinline__ hcu_fp4x32 hcu_fp4x32_to_fp8x32(
                         (unsigned)(f3 >> 32));
     return out;
 }
+
+// Sixteen nibbles (one uint2, 16 elements = the two 8-byte B fragments a lane
+// consumes per N32 block) -> one uint4 of E4M3 bytes.  The nibble array is the
+// FP8 element order with element pairs packed, so bytes 0..3 are the first
+// fragment and bytes 4..7 the second.
+__device__ __forceinline__ uint4 hcu_fp4x16_to_fp8x16(const uint2& packed,
+                                                      int e0, int e1) {
+    const unsigned long long f0 = hcu_fp4x8_to_fp8x8(packed.x, e0);
+    const unsigned long long f1 = hcu_fp4x8_to_fp8x8(packed.y, e1);
+    return make_uint4((unsigned)f0, (unsigned)(f0 >> 32), (unsigned)f1,
+                      (unsigned)(f1 >> 32));
+}

@@ -36,7 +36,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # Large EP groups have few rows per expert, so a single M tile is enough
     # and the smaller register footprint gives more waves in flight.  Grouped
     # FP8 weights carry FP32 K128 scales and use the per-group accumulator.
-    grouped = l1_weights[1].dim() == 3
+    mxfp4 = len(l1_weights) == 3      # (nibbles, exponent shifts, scale)
+    # The MXFP4 exponent array is also 3-D, so it must not look like the
+    # grouped FP8 scale layout.
+    grouped = l1_weights[1].dim() == 3 and not mxfp4
     fused_l1 = (not grouped and local_experts >= 8)
     # GEMM selection ladder, first match wins:
     #   grouped weights  -> grouped FP8 (K128 scales), L1 generic
@@ -123,14 +126,24 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l1_gemm = lib.hcu_gemm_l1
                 l2_gemm = plain_gemm
 
+    if mxfp4:
+        # MXFP4 weights only feed the N64 family: the conversion lives in its
+        # weight load.  N128 and the grouped path still need FP8 weights.
+        if grouped or not fused_l1:
+            raise ValueError('MXFP4 routed weights need the fused N64 path')
+        l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
+        l2_gemm = lib.hcu_gemm_l2_n64_mxfp4
+
+    def _wt(weights):
+        return tuple(ctypes.c_void_p(t.data_ptr()) for t in weights)
+
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
     if fused_l1:
         _check(lib, l1_gemm(
             ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
-            ctypes.c_void_p(l1_weights[0].data_ptr()),
-            ctypes.c_void_p(l1_weights[1].data_ptr()),
+            *_wt(l1_weights),
             ctypes.c_void_p(offsets_device.data_ptr()),
             ctypes.c_void_p(gate_up.data_ptr()),
             local_experts, hidden, 2 * intermediate,
@@ -167,15 +180,18 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # N64 L2 can write the down rows straight into the source rank's
     # contribution buffer, which removes the scatter kernel and the route
     # buffer round trip.  Other L2 variants keep the separate scatter.
-    fused_scatter = scatter is not None and \
-        l2_gemm is lib.hcu_gemm_l2_n64
+    fused_scatter = scatter is not None
     if fused_scatter:
-        l2_gemm = lib.hcu_gemm_l2_n64_scatter
+        if mxfp4:
+            l2_gemm = lib.hcu_gemm_l2_n64_mxfp4_scatter
+        else:
+            fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64
+            if fused_scatter:
+                l2_gemm = lib.hcu_gemm_l2_n64_scatter
     _check(lib, l2_gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
-        ctypes.c_void_p(l2_weights[0].data_ptr()),
-        ctypes.c_void_p(l2_weights[1].data_ptr()),
+        *_wt(l2_weights),
         ctypes.c_void_p(offsets_device.data_ptr()),
         ctypes.c_void_p(down.data_ptr()),
         local_experts, intermediate, hidden, stream,
