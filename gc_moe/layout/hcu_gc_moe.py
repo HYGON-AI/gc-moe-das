@@ -195,11 +195,17 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     """MXFP4 ``(nibble pairs [N, K/2], UE8M0 [N, K/32])`` -> the three tensors
     the N64 kernel consumes.
 
-    Returns ``(nibbles in register-direct order, exponent shifts [K/32, N],
-    per-channel fp32 scale)``.  The shift is ``(e - 127) - p`` where ``p`` is
-    the smallest block exponent in that output channel, so every shift lands in
-    [0, 6] and the kernel's byte-wise add cannot carry; the channel scale is
-    ``2^p`` and puts the magnitude back in the epilogue.
+    Returns ``(nibbles, block shifts, per-channel fp32 scale)`` in the layout the
+    kernel loads: a _lane_ owns 16 contiguous nibble bytes per (N32, K64) block,
+    holding two consecutive K32 blocks, and 8 contiguous shift bytes per
+    (K64, N64) block.  That makes both loads the full 16 / 8 bytes wide instead
+    of 8 / 1.
+
+    The shift is ``(e - 127) - p`` where ``p`` is the smallest block exponent in
+    that output channel, so every shift lands in [0, 6] and the kernel's
+    byte-wise add cannot carry; it is stored pre-scaled by 8 (the exponent field
+    offset) so the kernel never shifts it.  The channel scale is ``2^p`` and puts
+    the magnitude back in the epilogue.
     """
     n, k_half = weight.shape
     k = 2 * k_half
@@ -220,16 +226,33 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
         shift = shift[interleave_perm]
         channel_scale = channel_scale[interleave_perm]
 
+    if (k // 32) & 1:
+        raise ValueError('MXFP4 needs K divisible by 64')
+
     tiled = _tile_fp8_weight_reg(codes, n, k)        # (N/32, 2, 16, K/32, 4, 8)
     # Each 32-element block is four groups of eight; inside a group the first
     # four elements go to the low nibbles and the last four to the high nibbles
     # of the same four bytes, so the kernel can split the word with one mask
     # and one shift and needs no byte permute.
     quad = tiled.reshape(n // 32, 2, 16, k // 32, 4, 2, 4)
-    nibbles = (quad[..., 0, :] | (quad[..., 1, :] << 4)).reshape(
-        n // 32, 2, 16, k // 32, 16).contiguous()
-    return nibbles, shift.permute(1, 0).contiguous().to(torch.uint8), \
-        channel_scale.contiguous()
+    packed = (quad[..., 0, :] | (quad[..., 1, :] << 4)).reshape(
+        n // 32, 2, 16, k // 32, 16)
+    # The nibble array is lane major: 64 lanes x 8 bytes per K32 block, exactly
+    # what the kernel addresses (its old byte offset was `lane * 8`).  Pair two
+    # consecutive K32 blocks per lane so one 16-byte load covers both:
+    #   new[n32][ktp][lane][ktin][8] = old[n32][2*ktp+ktin][lane][8]
+    lanes = packed.reshape(n // 32, k // 32, 64, 8)
+    pairs = lanes.reshape(n // 32, k // 64, 2, 64, 8)
+    nibbles = pairs.permute(0, 1, 3, 2, 4).reshape(
+        n // 32, k // 64, 64, 16).contiguous()
+
+    # Shifts: 8 bytes per (K64, N64, lane), ordered
+    # [K32 half 0: q0, q1, q2, q3][K32 half 1: q0..q3] with q = N32*2 + N16.
+    add = (shift * 8).to(torch.uint8)                # pre-scaled, 0..48
+    ex = add.t().contiguous().view(k // 64, 2, n // 64, 4, 16)
+    ex = ex.permute(0, 2, 4, 1, 3)
+    expo = ex.reshape(k // 64, n // 64, 16, 8).contiguous()
+    return nibbles, expo, channel_scale.contiguous()
 
 
 def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
@@ -247,18 +270,18 @@ def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
             _gate_up_perm(rows, 16))
     perm = perm.to(l1_pair[0].device)
 
-    w1 = torch.empty((experts, rows // 32, 2, 16, hidden // 32, 16),
+    w1 = torch.empty((experts, rows // 32, hidden // 64, 64, 16),
                      dtype=torch.uint8, device=l1_pair[0].device)
     w1_s = torch.empty((experts, rows), dtype=torch.float32,
                        device=l1_pair[0].device)
-    w1_x = torch.empty((experts, hidden // 32, rows), dtype=torch.uint8,
-                       device=l1_pair[0].device)
-    w2 = torch.empty((experts, hidden // 32, 2, 16, intermediate // 32, 16),
+    w1_x = torch.empty((experts, hidden // 64, rows // 64, 16, 8),
+                       dtype=torch.uint8, device=l1_pair[0].device)
+    w2 = torch.empty((experts, hidden // 32, intermediate // 64, 64, 16),
                      dtype=torch.uint8, device=l2_pair[0].device)
     w2_s = torch.empty((experts, hidden), dtype=torch.float32,
                        device=l2_pair[0].device)
-    w2_x = torch.empty((experts, intermediate // 32, hidden), dtype=torch.uint8,
-                       device=l2_pair[0].device)
+    w2_x = torch.empty((experts, intermediate // 64, hidden // 64, 16, 8),
+                       dtype=torch.uint8, device=l2_pair[0].device)
     for e in range(experts):
         nib, sh, sc = _pack_mxfp4_matrix(l1_pair[0][e], l1_pair[1][e], perm)
         w1[e].copy_(nib)

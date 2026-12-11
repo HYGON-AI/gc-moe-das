@@ -9,95 +9,76 @@
 //         0.0   0.5   1.0   1.5   2.0   3.0   4.0   6.0
 //   0x00  0x30  0x38  0x3C  0x40  0x44  0x48  0x4C
 //
-// NIBBLE ORDER: for every group of eight consecutive elements the packer writes
-// elements 0..3 into the LOW nibbles and 4..7 into the HIGH nibbles of the same
-// four bytes, so a 32-bit word already splits into two ordered quads.
+// Multiplying by the UE8M0 block scale 2^(e-127) only shifts the E4M3 exponent
+// field, so it is a per-byte add of ((e - 127) << 3).  The shift is folded into
+// the lookup table instead of the converted bytes: the permute then emits the
+// final bytes and there is no second pass over the output.  The zero entry must
+// stay zero (0 * 2^s == 0), so only the three non-zero bytes of the low half of
+// the table are offset.  The packer stores the shift *pre-scaled* by 8, so the
+// kernel never shifts it.
 //
-// Folding the UE8M0 block scale 2^(e-127) is a per-byte integer add on the E4M3
-// exponent field, exact while the result stays one of the E4M3 normals.  The
-// packer owns that guarantee: one power of two per output channel, so every
-// folded exponent shifts by 0..6, which also keeps the byte add carry-free.
-// Zero magnitudes keep their sign, so -0 stays 0x80.
+// NIBBLE LAYOUT (packer and kernel must agree): per (N32 block, K64 block) a
+// lane owns 16 bytes holding two consecutive K32 blocks,
+//
+//   bytes 0..7   K32 half 0: N16 tile 0 (0..3), N16 tile 1 (4..7)
+//   bytes 8..15  K32 half 1: N16 tile 0 (8..11), N16 tile 1 (12..15)
+//
+// and within each 4-byte group elements 0..3 sit in the low nibbles and 4..7 in
+// the high nibbles, so a 32-bit word splits into two ordered quads and the two
+// sign bits of a byte are at bit 3 (low element) and bit 7 (high element).
+//
+// The packer also guarantees the folded exponent stays in [0, 6] (one power of
+// two per output channel), which keeps every byte inside the E4M3 normals and
+// makes the byte-wise add carry-free.  Zero magnitudes keep their sign, so -0
+// stays 0x80.
 
-// Magnitude table as eight E4M3 bytes, two halves for the byte permute.
 #define HCU_FP4_LUT_LO 0x3C383000u   // magnitudes 0..3
 #define HCU_FP4_LUT_HI 0x4C484440u   // magnitudes 4..7
 
-// Sixteen codes (eight nibbles per word) -> sixteen E4M3 bytes.  Four byte
-// permutes do the table lookup for all sixteen elements; the sign bits are
-// moved into place with masks.  This is one instruction per element, against
-// roughly two for the per-element bit algebra.
+// The two table halves for one 8-element fragment.  ``expo`` holds the
+// pre-scaled block shifts of this fragment's two N16 tiles in bytes 0 and 1, so
+// ``IDX`` picks one and a single v_perm broadcasts it into every byte.  A
+// constant selector keeps that one instruction, and the table's magnitude-0
+// entry stays 0x00 because only bytes 1..3 of it are offset.
+template <int IDX>
+__device__ __forceinline__ uint2 hcu_fp4x8_table(unsigned expo) {
+    const unsigned bcast =
+        __builtin_amdgcn_perm(expo, expo, 0x01010101u * (unsigned)IDX);
+    return make_uint2(HCU_FP4_LUT_LO + (bcast & 0xFFFFFF00u),
+                      HCU_FP4_LUT_HI + bcast);
+}
+
+// Sixteen nibbles (one uint2 = the two 8-byte B fragments of one K32 half per
+// N32 block) -> one uint4 of E4M3 bytes.  ``expo`` carries this fragment pair's
+// two block shifts in bytes 0 and 1.
 //
-// v_perm_b32 selector bytes 0..3 read the second data operand and 4..7 the
-// first, which is why the low table half is passed as the second operand.
-__device__ __forceinline__ uint4 hcu_fp4x16_decode(unsigned long long x) {
-    const unsigned x0 = (unsigned)x;
-    const unsigned x1 = (unsigned)(x >> 32);
-
-    const unsigned m0 = x0 & 0x07070707u;          // low nibbles of word 0
-    const unsigned h0 = (x0 >> 4) & 0x07070707u;   // high nibbles of word 0
-    const unsigned m1 = x1 & 0x07070707u;
-    const unsigned h1 = (x1 >> 4) & 0x07070707u;
-
-    uint4 r;
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(r.x) : "v"(HCU_FP4_LUT_HI), "v"(HCU_FP4_LUT_LO), "v"(m0));
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(r.y) : "v"(HCU_FP4_LUT_HI), "v"(HCU_FP4_LUT_LO), "v"(h0));
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(r.z) : "v"(HCU_FP4_LUT_HI), "v"(HCU_FP4_LUT_LO), "v"(m1));
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(r.w) : "v"(HCU_FP4_LUT_HI), "v"(HCU_FP4_LUT_LO), "v"(h1));
-
-    r.x |= (x0 << 4) & 0x80808080u;   // low-nibble sign bit 3 -> bit 7
-    r.y |= x0 & 0x80808080u;          // high-nibble sign is already at bit 7
-    r.z |= (x1 << 4) & 0x80808080u;
-    r.w |= x1 & 0x80808080u;
-    return r;
-}
-
-// Fold the block scale (a non-negative exponent shift) into eight converted
-// bytes, keeping the sign of the zero elements.
-__device__ __forceinline__ unsigned long long hcu_fp4x8_fold_scale(
-        unsigned long long fp8, unsigned long long nonzero, int exp_shift) {
-    const unsigned long long add =
-        (unsigned long long)(unsigned)(exp_shift << 3) * 0x0101010101010101ull;
-    return ((fp8 + add) & nonzero) | (fp8 & 0x8080808080808080ull);
-}
-
-// 0xFF in every byte whose magnitude part is non-zero: bit 7 of
-// ((b & 0x7F) + 0x7F) is set exactly when it is.
-__device__ __forceinline__ unsigned long long hcu_fp4x8_nonzero(
-        unsigned long long fp8) {
-    const unsigned long long m7 = fp8 & 0x7F7F7F7F7F7F7F7Full;
-    return ((((m7 + 0x7F7F7F7F7F7F7F7Full) | m7) & 0x8080808080808080ull) >> 7) *
-           0xFFull;
-}
-
-// Eight elements (four bytes) + one block exponent -> eight E4M3 bytes.
-__device__ __forceinline__ unsigned long long hcu_fp4x8_to_fp8x8(
-        unsigned packed4, int exp_shift) {
-    const uint4 d = hcu_fp4x16_decode(packed4);
-    const unsigned long long fp8 =
-        ((unsigned long long)d.y << 32) | d.x;
-    return hcu_fp4x8_fold_scale(fp8, hcu_fp4x8_nonzero(fp8), exp_shift);
-}
-
-// Sixteen nibbles (one uint2 = the two 8-byte B fragments a lane consumes per
-// N32 block) -> one uint4 of E4M3 bytes.  Bytes 0..3 of the nibble stream are
-// the first fragment and 4..7 the second, and each fragment carries one block
-// exponent.
+// v_perm_b32 indexes with the low FOUR bits of each selector byte (8..15 read
+// as zero, above that 0xFF), so the selectors are masked down to the three
+// magnitude bits; the sign bits cannot come out of the permute - an 8-byte table
+// cannot hold the sixteen signed codes - and are inserted afterwards: one 64-bit
+// shift (a single instruction here, unlike 64-bit AND/OR which split into two
+// 32-bit ops) brings both low-nibble signs to bit 7, then four fused
+// v_and_or_b32.
 __device__ __forceinline__ uint4 hcu_fp4x16_to_fp8x16(const uint2& packed,
-                                                      int e0, int e1) {
+                                                      unsigned expo) {
+    const uint2 t0 = hcu_fp4x8_table<0>(expo);
+    const uint2 t1 = hcu_fp4x8_table<1>(expo);
     const unsigned long long x =
         ((unsigned long long)packed.y << 32) | packed.x;
-    const uint4 d = hcu_fp4x16_decode(x);
-    const unsigned long long f0 = ((unsigned long long)d.y << 32) | d.x;
-    const unsigned long long f1 = ((unsigned long long)d.w << 32) | d.z;
-    const unsigned long long s0 =
-        hcu_fp4x8_fold_scale(f0, hcu_fp4x8_nonzero(f0), e0);
-    const unsigned long long s1 =
-        hcu_fp4x8_fold_scale(f1, hcu_fp4x8_nonzero(f1), e1);
-    return make_uint4((unsigned)s0, (unsigned)(s0 >> 32), (unsigned)s1,
-                      (unsigned)(s1 >> 32));
+
+    uint4 r;
+    r.x = __builtin_amdgcn_perm(t0.y, t0.x, (unsigned)x & 0x07070707u);
+    r.y = __builtin_amdgcn_perm(t0.y, t0.x,
+                                ((unsigned)x >> 4) & 0x07070707u);
+    r.z = __builtin_amdgcn_perm(t1.y, t1.x,
+                                (unsigned)(x >> 32) & 0x07070707u);
+    r.w = __builtin_amdgcn_perm(t1.y, t1.x,
+                                (unsigned)(x >> 36) & 0x07070707u);
+
+    const unsigned long long shifted = x << 4;
+    r.x |= (unsigned)shifted & 0x80808080u;
+    r.z |= (unsigned)(shifted >> 32) & 0x80808080u;
+    r.y |= (unsigned)x & 0x80808080u;
+    r.w |= (unsigned)(x >> 32) & 0x80808080u;
+    return r;
 }

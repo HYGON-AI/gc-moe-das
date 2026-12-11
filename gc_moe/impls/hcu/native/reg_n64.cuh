@@ -36,6 +36,8 @@ void hcu_fp8_gemm_n64_kernel(
     const int nt32 = N >> 5;
 #endif
     const int ktiles = K >> 5;
+    const int ktpairs = ktiles >> 1;   // K64 blocks (MXFP4 packing)
+    const int64_t n64 = N >> 6;        // N64 column groups (MXFP4 packing)
     // L2 interleaves the four warps in WARPS*KPAR groups so the concurrent
     // reads form one compact HBM window; L1 keeps contiguous K ranges.
     constexpr bool KINTER = !FUSE_L1;
@@ -46,6 +48,17 @@ void hcu_fp8_gemm_n64_kernel(
     const hcu_i32x4 res_a = hcu_make_buffer(x);
     const hcu_i32x4 res_b =
         hcu_make_buffer(w + (int64_t)e * ((int64_t)N * K));
+#else
+    // MXFP4 stream bases.  Everything except the K64 index is invariant across
+    // the K loop, and that index is wave uniform, so each iteration adds a
+    // scalar delta to a per-lane 64-bit base instead of rebuilding the address
+    // with 64-bit vector arithmetic.
+    const unsigned char* const wlane =
+        reinterpret_cast<const unsigned char*>(w) +
+        ((int64_t)e * nt32 + (g << 1)) * ktpairs * 1024 + (int64_t)lane * 16;
+    const unsigned char* const xlane =
+        w_expo + (int64_t)e * ktpairs * n64 * 128 + (int64_t)g * 128 +
+        (int64_t)(lane & 15) * 8;
 #endif
     __shared__ float partial[WARPS][16 * 64];
 
@@ -57,6 +70,15 @@ void hcu_fp8_gemm_n64_kernel(
         DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][4]{};
 
         int kbase = kbase0;
+#if !HCU_BUF_LOAD
+        int arow = row0 + frag_row;
+        if (arow >= end) arow = end - 1;
+        const __hip_fp8_e4m3* ap =
+            x + (int64_t)arow * K + (int64_t)kbase0 * 32 + frag_col;
+        const unsigned char* w0p = wlane + (int64_t)(kbase0 >> 1) * 1024;
+        const unsigned char* w1p = w0p + (int64_t)ktpairs * 1024;
+        const unsigned char* xp = xlane + (int64_t)(kbase0 >> 1) * n64 * 128;
+#endif
         for (int kg = 0; kg < kiters; ++kg, kbase += kstep) {
             uint4 b[KPAR][2];
             uint2 a[KPAR];
@@ -77,33 +99,46 @@ void hcu_fp8_gemm_n64_kernel(
                 hcu_buf_load16(b[j][1], res_b, boff + (blk1 - blk0));
             }
 #else
+            if constexpr (MXFP4) {
+                // KPAR fragments are two consecutive K32 blocks, so one 16-byte
+                // load per N32 block covers both and one 8-byte load covers the
+                // eight block shifts of the iteration: four 16-byte requests
+                // become two, and eight byte loads become one.
+                static_assert(KPAR == 2, "MXFP4 needs KPAR == 2");
+                const uint4 w0 = *reinterpret_cast<const uint4*>(w0p);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(w1p);
+                // ex.x = the four shifts of K32 half 0 (N32 block 0 tile 0/1
+                // then block 1 tile 0/1), ex.y = the same for half 1.  The two
+                // shifts a fragment needs are adjacent, so the low/high 16 bits
+                // are handed over as they are - the broadcast permute only reads
+                // bytes 0 and 1.
+                const uint2 ex = *reinterpret_cast<const uint2*>(xp);
+                b[0][0] = hcu_fp4x16_to_fp8x16(
+                    make_uint2(w0.x, w0.y), ex.x);
+                b[0][1] = hcu_fp4x16_to_fp8x16(
+                    make_uint2(w1.x, w1.y), ex.x >> 16);
+                b[1][0] = hcu_fp4x16_to_fp8x16(
+                    make_uint2(w0.z, w0.w), ex.y);
+                b[1][1] = hcu_fp4x16_to_fp8x16(
+                    make_uint2(w1.z, w1.w), ex.y >> 16);
 #pragma unroll
-            for (int j = 0; j < KPAR; ++j) {
-                int row = row0 + frag_row;
-                if (row >= end) row = end - 1;
-                const int kt = kbase + j;
-                a[j] = *reinterpret_cast<const uint2*>(
-                    x + (int64_t)row * K + kt * 32 + frag_col);
-                const int64_t base0 =
-                    ((((int64_t)e * nt32 + (g << 1)) * ktiles + kt) * 64 +
-                     lane) * 16;
-                const int64_t base1 =
-                    ((((int64_t)e * nt32 + ((g << 1) | 1)) * ktiles + kt) *
-                     64 + lane) * 16;
-                if constexpr (MXFP4) {
-                    // The nibble array is the FP8 element order with element
-                    // pairs packed, so a lane's 16 elements are 8 bytes.
-                    const unsigned char* nb =
-                        reinterpret_cast<const unsigned char*>(w);
-                    const int64_t xbase =
-                        ((int64_t)e * ktiles + kt) * N + g * 64 + (lane & 15);
-                    b[j][0] = hcu_fp4x16_to_fp8x16(
-                        *reinterpret_cast<const uint2*>(nb + (base0 >> 1)),
-                        (int)w_expo[xbase], (int)w_expo[xbase + 16]);
-                    b[j][1] = hcu_fp4x16_to_fp8x16(
-                        *reinterpret_cast<const uint2*>(nb + (base1 >> 1)),
-                        (int)w_expo[xbase + 32], (int)w_expo[xbase + 48]);
-                } else {
+                for (int j = 0; j < KPAR; ++j) {
+                    a[j] = *reinterpret_cast<const uint2*>(ap + j * 32);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < KPAR; ++j) {
+                    int row = row0 + frag_row;
+                    if (row >= end) row = end - 1;
+                    const int kt = kbase + j;
+                    a[j] = *reinterpret_cast<const uint2*>(
+                        x + (int64_t)row * K + kt * 32 + frag_col);
+                    const int64_t base0 =
+                        ((((int64_t)e * nt32 + (g << 1)) * ktiles + kt) * 64 +
+                         lane) * 16;
+                    const int64_t base1 =
+                        ((((int64_t)e * nt32 + ((g << 1) | 1)) * ktiles + kt) *
+                         64 + lane) * 16;
                     b[j][0] = *reinterpret_cast<const uint4*>(w + base0);
                     b[j][1] = *reinterpret_cast<const uint4*>(w + base1);
                 }
@@ -137,6 +172,12 @@ void hcu_fp8_gemm_n64_kernel(
                     }
                 }
             }
+#if !HCU_BUF_LOAD
+            ap += kstep * 32;
+            w0p += (kstep >> 1) * 1024;
+            w1p += (kstep >> 1) * 1024;
+            xp += (kstep >> 1) * 2 * N;
+#endif
         }
 
 #pragma unroll
@@ -233,6 +274,10 @@ static int hcu_fp8_gemm_n64_launch(
 #if HCU_BUF_LOAD
     if constexpr (MXFP4) return 2;   // MUBUF weight loads are FP8 only
 #endif
+    if constexpr (MXFP4) {
+        // The paired packing needs an even number of K32 blocks per expert.
+        if ((k & 63) || (k >> 5) < WARPS * KPAR) return 2;
+    }
     const dim3 grid(n / 64, experts);
     hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER, MXFP4>
         <<<grid, 64 * WARPS, 0, stream>>>(
