@@ -222,14 +222,14 @@ static int hcu_fp8_gemm_n64_launch(
 }
 
 #define HCU_REG_N64_WRAP(NAME, WARPS, KPAR)                                   \
-    extern "C" int hcu_fp8_gemm_l1_##NAME(                                    \
+    extern "C" int hcu_gemm_l1_##NAME(                                    \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n, float clamp,     \
             hipStream_t stream) {                                             \
         return hcu_fp8_gemm_n64_launch<true, WARPS, KPAR>(                \
             x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
     }                                                                         \
-    extern "C" int hcu_fp8_gemm_lds_##NAME(                                   \
+    extern "C" int hcu_gemm_l2_##NAME(                                   \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n,                  \
             hipStream_t stream) {                                             \
@@ -241,7 +241,7 @@ HCU_REG_N64_WRAP(n64, 4, 2)
 
 // L2 variant whose epilogue writes the down rows straight into the source
 // rank's contribution buffer: no route buffer, no scatter kernel.
-extern "C" int hcu_fp8_gemm_lds_n64_scatter(
+extern "C" int hcu_gemm_l2_n64_scatter(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n,
         hipStream_t stream, void* peers, const void* route_src,

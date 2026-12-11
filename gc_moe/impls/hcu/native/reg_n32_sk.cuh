@@ -156,14 +156,14 @@ static int hcu_fp8_gemm_n32_sk_launch(
 }
 
 #define HCU_REG_N32_SK_WRAP(NAME, WARPS)                                       \
-    extern "C" int hcu_fp8_gemm_l1_##NAME(                                    \
+    extern "C" int hcu_gemm_l1_##NAME(                                    \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n, float clamp,     \
             hipStream_t stream) {                                             \
         return hcu_fp8_gemm_n32_sk_launch<true, WARPS>(                    \
             x, xs, w, ws, off, out, e, k, n, clamp, stream);                  \
     }                                                                         \
-    extern "C" int hcu_fp8_gemm_lds_##NAME(                                   \
+    extern "C" int hcu_gemm_l2_##NAME(                                   \
             const void* x, const void* xs, const void* w, const void* ws,     \
             const void* off, void* out, int e, int k, int n,                  \
             hipStream_t stream) {                                             \

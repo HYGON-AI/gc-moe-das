@@ -290,8 +290,9 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
     if rows != 2 * intermediate or codes2.shape[-2] != hidden:
         raise ValueError('invalid routed weight shapes for the FP8 native backend')
     device = codes1.device
-    # Register-direct packing is the native per-channel default.  The
-    # persistent kernels consume the same fragment-interleaved layout.
+    # Register-direct packing is the native per-channel default: every N32/K32
+    # tile keeps the two N16 B fragments adjacent, so one 16 B lane load feeds
+    # both du_mma calls.
     reg_layout = os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
     if reg_layout:
         w1_codes = torch.empty(

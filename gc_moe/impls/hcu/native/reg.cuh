@@ -137,7 +137,7 @@ static int hcu_fp8_gemm_reg_launch(const void* x, const void* x_scale,
     return (int)hipGetLastError();
 }
 
-extern "C" int hcu_fp8_gemm_l1_reg(const void* x, const void* x_scale,
+extern "C" int hcu_gemm_l1_reg(const void* x, const void* x_scale,
                                    const void* w, const void* w_scale,
                                    const void* offsets, void* out,
                                    int experts, int k, int n, float clamp,
@@ -146,7 +146,7 @@ extern "C" int hcu_fp8_gemm_l1_reg(const void* x, const void* x_scale,
         x, x_scale, w, w_scale, offsets, out, experts, k, n, clamp, stream);
 }
 
-extern "C" int hcu_fp8_gemm_lds_reg(const void* x, const void* x_scale,
+extern "C" int hcu_gemm_l2_reg(const void* x, const void* x_scale,
                                     const void* w, const void* w_scale,
                                     const void* offsets, void* out,
                                     int experts, int k, int n,

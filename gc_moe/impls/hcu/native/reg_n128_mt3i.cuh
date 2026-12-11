@@ -259,7 +259,7 @@ static int hcu_fp8_gemm_n128i_launch(
     return (int)hipGetLastError();
 }
 
-extern "C" int hcu_fp8_gemm_lds_n128_mt3i(
+extern "C" int hcu_gemm_l2_n128_mt3i(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n,
         hipStream_t stream) {

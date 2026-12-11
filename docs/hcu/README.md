@@ -97,48 +97,47 @@ Mirrors the PPU structure with our own kernels:
   and the kernel is 27-39% faster.
   `GC_MOE_HCU_REG_LAYOUT=0` restores the legacy 16x32 K-major layout, where
   B tiles are staged into LDS with 16-byte cooperative loads and a
-  double-buffered K64 pipeline.  The persistent experiment now consumes the
-  register-direct layout.  The grid uses the
-  N-tile index as `x` and the expert index as `y`, so all N tiles of one
-  expert run consecutively and stream that expert's weight matrix
-  sequentially; this was materially faster than expert-fastest dispatch at
+  double-buffered K64 pipeline; the register-direct layout is the default.
+  Its grid uses the N-tile index as `x` and the expert index as `y`, so all
+  N tiles of one expert run consecutively and stream that expert's weight
+  matrix sequentially; this was materially faster than expert-fastest dispatch at
   both 8 and 32 token/rank.  The grouped K128 kernel keeps the LDS path from
   one row per expert because its FP32 group accumulator raises register
   pressure even when the row count is one.
 
-  `GC_MOE_HCU_PERSIST=1` alone keeps the plain register-direct kernels: after
-  the LDS bottleneck was removed, the persistent scheduler was measured
-  4-16% slower than the hardware CTA scheduler.  The persistent variants
-  (part/static and sparse fastd, sized to CU_count x occupancy) remain
-  available for experiments via `GC_MOE_HCU_PERSIST_KERNEL=1` together with
-  `GC_MOE_HCU_PERSIST=1`.
-
   For multi-expert local groups the L1 epilogue applies SwiGLU and writes a
   BF16 mid matrix; a per-route FP8 quantizer then feeds L2.  This removes the
-  standalone SwiGLU kernel and the 2x gate-up intermediate buffer.  The BF16
-  activations and int64 top-k ids are staged into the uncached IPC buffers by
-  a single vectorized kernel, so the publish path no longer launches a torch
-  cast/copy pair.  Large EP groups use a 1Mx2N
-  variant with a smaller register footprint; small EP groups use 4Mx2N.
+  standalone SwiGLU kernel and the 2x gate-up intermediate buffer.  The FP8
+  activations and the top-k ids are staged straight into the uncached IPC
+  buffers: each source quantizes a token row once and its peers pull the fp8
+  codes plus the row scale, and the id table is int16 instead of int32.
+  Large EP groups use a 1Mx2N variant with a smaller register footprint;
+  small EP groups use 4Mx2N.
   Workgroup barriers use `s_waitcnt lgkmcnt(0); s_barrier` rather than
   `__syncthreads`, which also orders global memory on HCU.
-- `ipc.py`: HIP IPC uncached symmetric buffers.  Each rank publishes its
-  activation rows into its own buffer; peers pull routed rows through HIP IPC
-  pointers.  Expert contributions are scattered into each source rank's peer
-  buffer and combined locally.
+- `ipc.py`: HIP IPC uncached symmetric buffers.  Each rank owns
+  `x_all` (fp8 codes) plus `xs_all` (one row scale) and publishes them; peers
+  pull the routed rows.  Contributions live in a bf16 `contrib` buffer, which
+  is exact because the per-route down output is bf16 as well.
 - `moe.py`: route construction, local expert launch, scatter and combine.
-  Top-k ids are published in an uncached IPC buffer; route counting, prefix
-  offsets and route construction run entirely in HIP kernels on the device.
-  Only the actual token count is exchanged, so the padding rows no longer need
-  to be filled or scanned.  Combine reads the single owning rank's
-  contribution for each route, which also removes the per-call zeroing of the
-  full contribution buffer.  Activation rows and contributions move over HIP
-  IPC.  Synchronization uses a per-rank uncached epoch flag array:
-  `publish_wait` sets the local ready epoch with system-scope release and spins
-  on peer ready epochs, and `wait_done` does the same for scattered
-  contributions.  The decode path has no host barrier, no
-  `torch.cuda.synchronize`, no device-to-host copy and no RCCL metadata
-  exchange.
+  One decode is eight HIP kernels on the N64 path:
+  `quantize_rows_fp8_ids` (input FP8 + id staging), `route_build` (activation
+  flag, peer id gather, route table), `dispatch_rows_fp8` (routed row pull),
+  the L1 GEMM, `quantize_routes_fp8` (SwiGLU + FP8), the L2 GEMM, `wait_done`
+  and `combine_owners`.  The N128 path adds `scatter_contrib`, because only
+  the N64 L2 writes each down row straight into the contribution buffer.
+  Three per-rank epoch flags carry readiness instead of a single barrier:
+  `flags[0]` the int16 id table (published by block 0 of the quantize kernel,
+  so the exchange overlaps with the quantization), `flags[2]` the local FP8
+  activations (published by `route_build`, which is enqueued after the
+  quantization) and `flags[1]` the scattered contributions.  The dispatch
+  waits on `flags[2]` of the single source each row comes from, so a slow rank
+  delays only its own rows rather than the whole step.  Route counting, prefix
+  offsets and route construction run in one block on the device.  Combine
+  reads only the owning rank's contribution for each route, which removes the
+  per-call zeroing of the full contribution buffer.  The decode path has no
+  host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
+  RCCL metadata exchange.
 
 Routed experts accept either the MXFP4-derived per-channel FP8 layout or a
 grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group

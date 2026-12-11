@@ -91,7 +91,6 @@ class HCUGCSymmBuffer:
         self._native_ids_g = None
         self._native_route_counts = None
         self._native_route_offsets = None
-        self._native_route_cursor = None
         self._native_route_src = None
         self._native_route_token = None
         self._native_route_slot = None
@@ -131,8 +130,6 @@ class HCUGCSymmBuffer:
                 (self.layout.local_experts,), dtype=torch.int32, device=device)
             self._native_route_offsets = torch.empty(
                 (self.layout.local_experts + 1,), dtype=torch.int32, device=device)
-            self._native_route_cursor = torch.empty(
-                (self.layout.local_experts,), dtype=torch.int32, device=device)
             self._native_route_src = torch.empty(
                 (max_routes,), dtype=torch.int32, device=device)
             self._native_route_token = torch.empty(

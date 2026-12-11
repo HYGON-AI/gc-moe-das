@@ -25,8 +25,7 @@ def _stream(device):
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
-                          fast_lds=False, fast_direct=False, sk_warps=0,
-                          hot_rows=False, scatter=None):
+                          sk_warps=0, hot_rows=False, scatter=None):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -39,24 +38,24 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # FP8 weights carry FP32 K128 scales and use the per-group accumulator.
     grouped = l1_weights[1].dim() == 3
     fused_l1 = (not grouped and local_experts >= 8)
+    # GEMM selection ladder, first match wins:
+    #   grouped weights  -> grouped FP8 (K128 scales), L1 generic
+    #   non-fused L1     -> plain per-expert GEMM for gate/up
+    #   register layout  -> N128 hybrid/MT2/single-M, N64, N32 split-K
+    #   LDS layout       -> LDS-staged pair, else the generic pair
     if grouped:
         grouped_lds = (use_grouped_lds and (hidden & 127) == 0
                        and (intermediate & 127) == 0)
-        gemm = (lib.hcu_fp8_gemm_grouped_lds if grouped_lds
-                else lib.hcu_fp8_gemm_grouped)
-        l1_gemm = lib.hcu_fp8_gemm_l1
-        l2_gemm = gemm
+        plain_gemm = (lib.hcu_fp8_gemm_grouped_lds if grouped_lds
+                      else lib.hcu_fp8_gemm_grouped)
+        l1_gemm = lib.hcu_gemm_l1
+        l2_gemm = plain_gemm
     elif local_experts >= 8:
-        gemm = lib.hcu_fp8_gemm_small
+        plain_gemm = lib.hcu_fp8_gemm_small
     else:
-        gemm = lib.hcu_fp8_gemm
+        plain_gemm = lib.hcu_fp8_gemm
     if not grouped:
         reg_layout = os.environ.get('GC_MOE_HCU_REG_LAYOUT', '1') != '0'
-        # The persistent scheduler is slower than the hardware CTA scheduler
-        # once B is register-direct.  PERSIST alone keeps the best plain
-        # kernel; forcing the persistent variants requires the explicit
-        # PERSIST_KERNEL switch.
-        persist_kernel = (os.environ.get('GC_MOE_HCU_PERSIST_KERNEL') == '1')
         # N64 covers two consecutive N32 blocks; it reads the same packed
         # weights and needs N % 64 == 0 and K % 256 == 0 for both GEMMs.
         ntile_env = os.environ.get('GC_MOE_HCU_NTILE', 'auto')
@@ -83,56 +82,46 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         if os.environ.get('GC_MOE_HCU_MT2') == '0':
             mtile = '1'
         if (reg_layout and (hidden & 31) == 0 and (intermediate & 31) == 0):
-            if fused_l1 and persist_kernel and fast_lds:
-                l1_gemm = lib.hcu_fp8_gemm_l1_reg_part
-                l2_gemm = lib.hcu_fp8_gemm_lds_reg_static
-            elif fused_l1 and persist_kernel and fast_direct:
-                l1_gemm = lib.hcu_fp8_gemm_l1_reg_fastd
-                l2_gemm = lib.hcu_fp8_gemm_lds_reg_fastd
-            elif fused_l1 and sk_warps and n128_l1:
+            if fused_l1 and sk_warps and n128_l1:
                 if mtile == '3':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128_hybrid
+                    l1_gemm = lib.hcu_gemm_l1_n128_hybrid
                 elif mtile == '2':
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128_mt2
+                    l1_gemm = lib.hcu_gemm_l1_n128_mt2
                 else:
-                    l1_gemm = lib.hcu_fp8_gemm_l1_n128
+                    l1_gemm = lib.hcu_gemm_l1_n128
                 if n128_l2:
                     if mtile == '3':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt3i
+                        l2_gemm = lib.hcu_gemm_l2_n128_mt3i
                     elif mtile == '2':
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128_mt2
+                        l2_gemm = lib.hcu_gemm_l2_n128_mt2
                     else:
-                        l2_gemm = lib.hcu_fp8_gemm_lds_n128
+                        l2_gemm = lib.hcu_gemm_l2_n128
                 else:
-                    l2_gemm = (lib.hcu_fp8_gemm_lds_n64 if n64_ok
-                               else lib.hcu_fp8_gemm_lds_n32_sk)
+                    l2_gemm = (lib.hcu_gemm_l2_n64 if n64_ok
+                               else lib.hcu_gemm_l2_n32_sk)
             elif fused_l1 and sk_warps and n64_ok:
-                l1_gemm = lib.hcu_fp8_gemm_l1_n64
-                l2_gemm = lib.hcu_fp8_gemm_lds_n64
+                l1_gemm = lib.hcu_gemm_l1_n64
+                l2_gemm = lib.hcu_gemm_l2_n64
             elif fused_l1 and sk_warps:
-                l1_gemm = lib.hcu_fp8_gemm_l1_n32_sk
-                l2_gemm = lib.hcu_fp8_gemm_lds_n32_sk
+                l1_gemm = lib.hcu_gemm_l1_n32_sk
+                l2_gemm = lib.hcu_gemm_l2_n32_sk
             elif fused_l1:
-                l1_gemm = lib.hcu_fp8_gemm_l1_reg
-                l2_gemm = lib.hcu_fp8_gemm_lds_reg
+                l1_gemm = lib.hcu_gemm_l1_reg
+                l2_gemm = lib.hcu_gemm_l2_reg
             else:
-                gemm = lib.hcu_fp8_gemm_lds_reg
-                l2_gemm = lib.hcu_fp8_gemm_lds_reg
+                gemm = lib.hcu_gemm_l2_reg
+                l2_gemm = lib.hcu_gemm_l2_reg
         else:
+            # Non register-direct fallback: the LDS-staged pair is only valid
+            # when the fused L1 output can be blocked by 64 columns.
             use_lds = (use_lds and fused_l1 and (hidden & 63) == 0
                        and (intermediate & 63) == 0)
             if use_lds:
-                l1_gemm = (lib.hcu_fp8_gemm_l1_part if fast_lds
-                           else lib.hcu_fp8_gemm_l1_lds)
-                l2_gemm = (lib.hcu_fp8_gemm_lds_static if fast_lds
-                           else lib.hcu_fp8_gemm_lds)
-            elif (fast_direct and fused_l1 and (hidden & 31) == 0
-                  and (intermediate & 31) == 0):
-                l1_gemm = lib.hcu_fp8_gemm_l1_fastd
-                l2_gemm = lib.hcu_fp8_gemm_lds_fastd
+                l1_gemm = lib.hcu_gemm_l1_lds
+                l2_gemm = lib.hcu_gemm_l2
             else:
-                l1_gemm = lib.hcu_fp8_gemm_l1
-                l2_gemm = gemm
+                l1_gemm = lib.hcu_gemm_l1
+                l2_gemm = plain_gemm
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
@@ -147,7 +136,7 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             local_experts, hidden, 2 * intermediate,
             float(activation_clamp), stream), 'l1 fused gemm')
     else:
-        _check(lib, gemm(
+        _check(lib, plain_gemm(
             ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
             ctypes.c_void_p(l1_weights[0].data_ptr()),
@@ -179,9 +168,9 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # contribution buffer, which removes the scatter kernel and the route
     # buffer round trip.  Other L2 variants keep the separate scatter.
     fused_scatter = scatter is not None and \
-        l2_gemm is lib.hcu_fp8_gemm_lds_n64
+        l2_gemm is lib.hcu_gemm_l2_n64
     if fused_scatter:
-        l2_gemm = lib.hcu_fp8_gemm_lds_n64_scatter
+        l2_gemm = lib.hcu_gemm_l2_n64_scatter
     _check(lib, l2_gemm(
         ctypes.c_void_p(act_q.data_ptr()),
         ctypes.c_void_p(act_scale.data_ptr()),
@@ -407,7 +396,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(state.flags.data_ptr()),
             rank, tokens, topk, state.epoch, stream), 'quantize x + publish ids')
     else:
-        _check(lib, lib.hcu_publish_empty(
+        _check(lib, lib.hcu_publish_ids_empty(
             ctypes.c_void_p(state.flags.data_ptr()), state.epoch, stream),
             'publish empty ids')
 
@@ -426,7 +415,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(state.peer_flags.data_ptr()),
         tokens * topk, state.epoch, stream), 'route build')
 
-    _check(lib, lib.hcu_gather_rows_q(
+    _check(lib, lib.hcu_dispatch_rows_fp8(
         ctypes.c_void_p(state.peer_x.data_ptr()),
         ctypes.c_void_p(state.peer_xs.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
@@ -439,13 +428,10 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         state.epoch, stream), 'gather rows')
 
     routes = tokens * topk
-    persistent = os.environ.get('GC_MOE_HCU_PERSIST') == '1'
     down = _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
         use_lds=routes >= local_experts * 4,
         use_grouped_lds=routes >= local_experts,
-        fast_lds=persistent and routes < local_experts * 12,
-        fast_direct=persistent and routes >= local_experts,
         sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
         hot_rows=(routes >= local_experts * 12),
         scatter=(

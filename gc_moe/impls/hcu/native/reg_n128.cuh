@@ -263,7 +263,7 @@ static int hcu_fp8_gemm_n128_launch(
     return (int)hipGetLastError();
 }
 
-extern "C" int hcu_fp8_gemm_l1_n128(
+extern "C" int hcu_gemm_l1_n128(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n, float clamp,
         hipStream_t stream) {
@@ -271,7 +271,7 @@ extern "C" int hcu_fp8_gemm_l1_n128(
         x, xs, w, ws, off, out, e, k, n, clamp, stream);
 }
 
-extern "C" int hcu_fp8_gemm_lds_n128(
+extern "C" int hcu_gemm_l2_n128(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n,
         hipStream_t stream) {
@@ -279,7 +279,7 @@ extern "C" int hcu_fp8_gemm_lds_n128(
         x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
 }
 
-extern "C" int hcu_fp8_gemm_l1_n128_mt2(
+extern "C" int hcu_gemm_l1_n128_mt2(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n, float clamp,
         hipStream_t stream) {
@@ -287,7 +287,7 @@ extern "C" int hcu_fp8_gemm_l1_n128_mt2(
         x, xs, w, ws, off, out, e, k, n, clamp, stream);
 }
 
-extern "C" int hcu_fp8_gemm_lds_n128_mt2(
+extern "C" int hcu_gemm_l2_n128_mt2(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n,
         hipStream_t stream) {
@@ -295,7 +295,7 @@ extern "C" int hcu_fp8_gemm_lds_n128_mt2(
         x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
 }
 
-extern "C" int hcu_fp8_gemm_lds_n128_mt3(
+extern "C" int hcu_gemm_l2_n128_mt3(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n,
         hipStream_t stream) {
@@ -303,7 +303,7 @@ extern "C" int hcu_fp8_gemm_lds_n128_mt3(
         x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
 }
 
-extern "C" int hcu_fp8_gemm_l1_n128_hybrid(
+extern "C" int hcu_gemm_l1_n128_hybrid(
         const void* x, const void* xs, const void* w, const void* ws,
         const void* off, void* out, int e, int k, int n, float clamp,
         hipStream_t stream) {
