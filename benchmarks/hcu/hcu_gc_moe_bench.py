@@ -9,7 +9,9 @@ import torch
 import torch.distributed as dist
 
 from gc_moe import get_symm_buffer_for_gc_moe_hcu, hcu_fp4_fp4_gc_moe, hcu_fp8_fp4_gc_moe
-from gc_moe.layout.hcu_gc_moe import mxfp4_to_u4_pair, pack_hcu_weights_from_u4
+from gc_moe.layout.hcu_gc_moe import (mxfp4_enabled, mxfp4_to_u4_pair,
+                                    pack_hcu_weights_from_mxfp4,
+                                    pack_hcu_weights_from_u4)
 from tests.hcu.hcu_gc_moe_cases import (
     MODEL_PRESETS,
     _grouped_pack,
