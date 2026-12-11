@@ -389,27 +389,33 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     stream = _stream(device)
     max_routes = sym_buffer._native_route_src.numel()
 
-    # Stage and publish the ids first, then quantize: peers' flags arrive while
-    # this rank is still quantizing, so the sync wait is off the critical path.
+    # Two independent readiness signals instead of one global barrier:
+    #   flag[0] = id table published (block 0 of the quantize kernel)
+    #   flag[2] = activations written (the route build, enqueued after it)
+    # The id exchange therefore overlaps the quantization, and the activation
+    # pull waits per source only.
     state.epoch += 1
-    _check(lib, lib.hcu_stage_ids_publish(
-        ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
-        ctypes.c_void_p(state.ids_all.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ctypes.c_void_p(state.flags.data_ptr()),
-        rank, tokens, topk, state.epoch, stream), 'stage ids + publish')
-
     if tokens:
-        _check(lib, lib.hcu_quantize_rows_fp8(
+        _check(lib, lib.hcu_quantize_rows_fp8_ids(
             ctypes.c_void_p(sym_buffer.x.data_ptr()),
             ctypes.c_void_p(state.x_all.data_ptr()),
             ctypes.c_void_p(state.xs_all.data_ptr()),
-            tokens, hidden, stream), 'quantize x')
+            tokens, hidden,
+            ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
+            ctypes.c_void_p(state.ids_all.data_ptr()),
+            ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+            ctypes.c_void_p(state.flags.data_ptr()),
+            rank, tokens, topk, state.epoch, stream), 'quantize x + publish ids')
+    else:
+        _check(lib, lib.hcu_publish_empty(
+            ctypes.c_void_p(state.flags.data_ptr()), state.epoch, stream),
+            'publish empty ids')
 
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
     _check(lib, lib.hcu_route_build(
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
+        ctypes.c_void_p(state.flags.data_ptr()),
         ctypes.c_void_p(counts.data_ptr()),
         ctypes.c_void_p(offsets.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
@@ -418,7 +424,6 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         rank, local_experts, ranks, tokens, topk,
         ctypes.c_void_p(state.peer_ids.data_ptr()),
         ctypes.c_void_p(state.peer_flags.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
         tokens * topk, state.epoch, stream), 'route build')
 
     _check(lib, lib.hcu_gather_rows_q(
@@ -430,7 +435,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         local_experts,
         ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
-        max_routes, hidden, stream), 'gather rows')
+        max_routes, hidden, ctypes.c_void_p(state.peer_flags.data_ptr()),
+        state.epoch, stream), 'gather rows')
 
     routes = tokens * topk
     persistent = os.environ.get('GC_MOE_HCU_PERSIST') == '1'
