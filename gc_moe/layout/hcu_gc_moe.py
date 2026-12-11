@@ -221,8 +221,13 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
         channel_scale = channel_scale[interleave_perm]
 
     tiled = _tile_fp8_weight_reg(codes, n, k)        # (N/32, 2, 16, K/32, 4, 8)
-    flat = tiled.reshape(n // 32, 2, 16, k // 32, 32)
-    nibbles = (flat[..., 0::2] | (flat[..., 1::2] << 4)).contiguous()
+    # Each 32-element block is four groups of eight; inside a group the first
+    # four elements go to the low nibbles and the last four to the high nibbles
+    # of the same four bytes, so the kernel can split the word with one mask
+    # and one shift and needs no byte permute.
+    quad = tiled.reshape(n // 32, 2, 16, k // 32, 4, 2, 4)
+    nibbles = (quad[..., 0, :] | (quad[..., 1, :] << 4)).reshape(
+        n // 32, 2, 16, k // 32, 16).contiguous()
     return nibbles, shift.permute(1, 0).contiguous().to(torch.uint8), \
         channel_scale.contiguous()
 
