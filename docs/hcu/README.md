@@ -145,6 +145,20 @@ grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
 every 128-element K boundary, then applies the per-token activation scale in
 the epilogue.
 
+`GC_MOE_HCU_MXFP4=1` keeps the routed weights in their source MXFP4 form
+instead of requantising them to FP8: one E2M1 nibble per element plus the
+UE8M0 block scale per 32 K, which halves the weight bytes.  The kernel
+converts at load time; the conversion is exact because a power-of-two block
+scale only shifts the E4M3 exponent, and the packer picks one power of two per
+output channel so the folded exponent lands in [0, 6] and the byte-wise add
+cannot carry.  A lane loads 16 nibble bytes per (N32, K64) block, covering two
+consecutive K32 slices, so the weight request count per K iteration is the
+same as FP8 and only the bytes halve.  The tile ladder differs from FP8
+because the kernels end up conversion-bound rather than bandwidth-bound: L2
+takes N128 from the first routed row, L1 needs about twelve rows per expert,
+and both switch to the MT2 schedule at twenty, where one converted weight
+fragment feeds two M tiles and the conversion count halves.
+
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
 `GC_MOE_HIPCC` overrides the compiler and `GC_MOE_HCU_ARCH` overrides the

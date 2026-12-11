@@ -9,7 +9,7 @@
 //   MT2       (MTMAX=2, KPAR2)  L1 + L2
 //   MT3       (MTMAX=3, KPAR1)  L2
 //   hybrid    (3-tile MT3 groups + trailing MT2 groups)  L1
-template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX>
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool MXFP4 = false>
 __device__ __forceinline__ void hcu_n128_group(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
@@ -17,7 +17,9 @@ __device__ __forceinline__ void hcu_n128_group(
         int e, int g, int warp, int lane, int start, int end,
         int ktiles, int k_per, int k0, int64_t block_stride,
         int m0, int nm, float (*partial)[16 * 64],
-        hcu_i32x4 res_a, hcu_i32x4 res_b) {
+        hcu_i32x4 res_a, hcu_i32x4 res_b,
+        const unsigned char* wlane = nullptr,
+        const unsigned char* xlane = nullptr) {
     constexpr int TPP = 4;
     constexpr int PART_COLS = TPP * 16;
     const int frag_row = lane & 0xf;
@@ -56,23 +58,67 @@ __device__ __forceinline__ void hcu_n128_group(
         }
         hcu_buf_wait0(b[0][0].x);
 #else
+        if constexpr (MXFP4) {
+            // KPAR is 2, so one 16-byte lane load per N32 block covers both K32
+            // blocks of the iteration: four requests instead of eight.  The two
+            // N64 exponent groups of the N128 tile are two 8-byte loads.
+            static_assert(KPAR == 2, "MXFP4 needs KPAR == 2");
+            const int ktp = (k0 + i) >> 1;
+            const unsigned char* wp = wlane + (int64_t)ktp * 1024;
+            const unsigned char* xp = xlane + (int64_t)ktp * (int64_t)(N >> 6) * 128;
+            const int ktpairs = ktiles >> 1;
+            uint4 wv[4];
+            uint2 ex[2];
 #pragma unroll
-        for (int j = 0; j < KPAR; ++j) {
-            const int kt = k0 + i + j;
-            const int64_t base =
-                ((((int64_t)e * nt32 + g * 4) * ktiles + kt) * 64 + lane) * 16;
+            for (int s = 0; s < 4; ++s)
+                wv[s] = *reinterpret_cast<const uint4*>(
+                    wp + (int64_t)s * ktpairs * 1024);
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                b[j][s] = *reinterpret_cast<const uint4*>(
-                    w + base + s * block_stride);
+            for (int u = 0; u < 2; ++u)
+                ex[u] = *reinterpret_cast<const uint2*>(xp + u * 128);
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                const int kt = k0 + i + j;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const unsigned word =
+                        (j == 0) ? ex[s >> 1].x : ex[s >> 1].y;
+                    const uint4 w4 = wv[s];
+                    b[j][s] = hcu_fp4x16_to_fp8x16(
+                        (j == 0) ? make_uint2(w4.x, w4.y)
+                                 : make_uint2(w4.z, w4.w),
+                        word >> (16 * (s & 1)));
+                }
+#pragma unroll
+                for (int m = 0; m < MTMAX; ++m) {
+                    if (m < nm) {
+                        int row = row00 + m * 16 + frag_row;
+                        if (row >= end) row = end - 1;
+                        a[j][m] = *reinterpret_cast<const uint2*>(
+                            x + (int64_t)row * K + kt * 32 + frag_col);
+                    }
+                }
             }
+        } else {
 #pragma unroll
-            for (int m = 0; m < MTMAX; ++m) {
-                if (m < nm) {
-                    int row = row00 + m * 16 + frag_row;
-                    if (row >= end) row = end - 1;
-                    a[j][m] = *reinterpret_cast<const uint2*>(
-                        x + (int64_t)row * K + kt * 32 + frag_col);
+            for (int j = 0; j < KPAR; ++j) {
+                const int kt = k0 + i + j;
+                const int64_t base =
+                    ((((int64_t)e * nt32 + g * 4) * ktiles + kt) * 64 + lane) *
+                    16;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    b[j][s] = *reinterpret_cast<const uint4*>(
+                        w + base + s * block_stride);
+                }
+#pragma unroll
+                for (int m = 0; m < MTMAX; ++m) {
+                    if (m < nm) {
+                        int row = row00 + m * 16 + frag_row;
+                        if (row >= end) row = end - 1;
+                        a[j][m] = *reinterpret_cast<const uint2*>(
+                            x + (int64_t)row * K + kt * 32 + frag_col);
+                    }
                 }
             }
         }
@@ -195,13 +241,15 @@ __device__ __forceinline__ void hcu_n128_group(
     }
 }
 
-template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID>
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID,
+          bool MXFP4 = false>
 __global__ __launch_bounds__(64 * WARPS)
 void hcu_fp8_gemm_n128_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
-        int K, int N, float clamp) {
+        int K, int N, float clamp,
+        const unsigned char* w_expo) {
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -214,6 +262,16 @@ void hcu_fp8_gemm_n128_kernel(
     const int k_per = ktiles / WARPS;
     const int k0 = warp * k_per;
     const int64_t block_stride = (int64_t)ktiles * 1024;
+    // MXFP4: per-lane stream bases; only the K64 index changes per iteration.
+    const unsigned char* wlane = nullptr;
+    const unsigned char* xlane = nullptr;
+    if constexpr (MXFP4) {
+        wlane = reinterpret_cast<const unsigned char*>(w) +
+                ((int64_t)e * (N >> 5) + g * 4) * (ktiles >> 1) * 1024 +
+                (int64_t)lane * 16;
+        xlane = w_expo + ((int64_t)e * (ktiles >> 1) * (N >> 6) + g * 2) * 128 +
+                (int64_t)(lane & 15) * 8;
+    }
     const hcu_i32x4 res_a = hcu_make_buffer(x);
     const hcu_i32x4 res_b =
         hcu_make_buffer(w + (int64_t)e * ((int64_t)N * K));
@@ -223,43 +281,49 @@ void hcu_fp8_gemm_n128_kernel(
         const int remaining = mtiles - m0;
         if constexpr (HYBRID) {
             if (remaining >= 3) {
-                hcu_n128_group<FUSE_L1, WARPS, 1, 3>(
+                hcu_n128_group<FUSE_L1, WARPS, 1, 3, MXFP4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0, 3,
-                    partial, res_a, res_b);
+                    partial, res_a, res_b, wlane, xlane);
                 m0 += 3;
             } else {
-                hcu_n128_group<FUSE_L1, WARPS, 2, 2>(
+                hcu_n128_group<FUSE_L1, WARPS, 2, 2, MXFP4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0,
-                    remaining, partial, res_a, res_b);
+                    remaining, partial, res_a, res_b, wlane, xlane);
                 m0 += remaining;
             }
         } else {
             const int nm = (remaining < MTMAX) ? remaining : MTMAX;
-            hcu_n128_group<FUSE_L1, WARPS, KPAR, MTMAX>(
+            hcu_n128_group<FUSE_L1, WARPS, KPAR, MTMAX, MXFP4>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
                 start, end, ktiles, k_per, k0, block_stride, m0, nm,
-                partial, res_a, res_b);
+                partial, res_a, res_b, wlane, xlane);
             m0 += nm;
         }
     }
 }
 
-template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID>
+template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX, bool HYBRID,
+          bool MXFP4 = false>
 static int hcu_fp8_gemm_n128_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
-        hipStream_t stream) {
+        hipStream_t stream, const void* w_expo = nullptr) {
     if (experts <= 0 || n <= 0 || (k & 31) || (n & 127)) return 2;
     constexpr int kNeed = HYBRID ? WARPS * 2 : WARPS * KPAR;
     if (((k >> 5) % kNeed) != 0) return 2;
+    if constexpr (MXFP4) {
+        // The paired K32 packing needs an even number of blocks per expert.
+        if ((k & 63) || (k >> 5) < WARPS * KPAR) return 2;
+    }
     const dim3 grid(n / 128, experts);
-    hcu_fp8_gemm_n128_kernel<FUSE_L1, WARPS, KPAR, MTMAX, HYBRID>
+    hcu_fp8_gemm_n128_kernel<FUSE_L1, WARPS, KPAR, MTMAX, HYBRID, MXFP4>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
-            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp);
+            (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp,
+            (const unsigned char*)w_expo);
     return (int)hipGetLastError();
 }
 
@@ -309,4 +373,40 @@ extern "C" int hcu_gemm_l1_n128_hybrid(
         hipStream_t stream) {
     return hcu_fp8_gemm_n128_launch<true, 4, 2, 2, true>(
         x, xs, w, ws, off, out, e, k, n, clamp, stream);
+}
+
+// MXFP4 entries: the weight pointer is a nibble stream (16 bytes per lane per
+// N32 block, two K32 halves) and ``wx`` carries the block shifts.  Only the
+// KPAR=2 schedules are provided; MT3/MT3i run a single K32 block per step and
+// would need a different grain.
+extern "C" int hcu_gemm_l1_n128_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        float clamp, hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<true, 4, 2, 1, false, true>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream, wx);
+}
+
+extern "C" int hcu_gemm_l2_n128_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<false, 4, 2, 1, false, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream, wx);
+}
+
+extern "C" int hcu_gemm_l1_n128_mt2_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        float clamp, hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<true, 4, 2, 2, false, true>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream, wx);
+}
+
+extern "C" int hcu_gemm_l2_n128_mt2_mxfp4(
+        const void* x, const void* xs, const void* w, const void* wx,
+        const void* ws, const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n128_launch<false, 4, 2, 2, false, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream, wx);
 }

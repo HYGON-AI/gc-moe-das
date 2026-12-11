@@ -25,7 +25,8 @@ def _stream(device):
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
-                          sk_warps=0, hot_rows=False, scatter=None):
+                          sk_warps=0, hot_rows=False, dense_rows=False,
+                          scatter=None):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -127,12 +128,30 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l2_gemm = plain_gemm
 
     if mxfp4:
-        # MXFP4 weights only feed the N64 family: the conversion lives in its
-        # weight load.  N128 and the grouped path still need FP8 weights.
+        # MXFP4 weights: the paired 16-byte stream halves the weight bytes, so
+        # the tile optimum moves away from the FP8 ladder.  Measured per expert
+        # row count (N64 / N128 / N128-MT2 sweep):
+        #   L2 takes N128 from the first row - it halves the activation re-reads
+        #   L1 needs about twelve rows before N128 pays
+        #   both take MT2 once an expert holds two M tiles, where one converted
+        #   fragment feeds both
         if grouped or not fused_l1:
-            raise ValueError('MXFP4 routed weights need the fused N64 path')
-        l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
-        l2_gemm = lib.hcu_gemm_l2_n64_mxfp4
+            raise ValueError(
+                'MXFP4 routed weights need the fused register path')
+        mx_n128 = (ntile_env != '64' and (hidden % 128) == 0
+                   and (intermediate % 64) == 0 and (hidden & 31) == 0)
+        if mx_n128 and dense_rows and mtile != '1':
+            l1_gemm = lib.hcu_gemm_l1_n128_mt2_mxfp4
+            l2_gemm = lib.hcu_gemm_l2_n128_mt2_mxfp4
+        elif mx_n128 and hot_rows:
+            l1_gemm = lib.hcu_gemm_l1_n128_mxfp4
+            l2_gemm = lib.hcu_gemm_l2_n128_mxfp4
+        elif mx_n128:
+            l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
+            l2_gemm = lib.hcu_gemm_l2_n128_mxfp4
+        else:
+            l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
+            l2_gemm = lib.hcu_gemm_l2_n64_mxfp4
 
     def _wt(weights):
         return tuple(ctypes.c_void_p(t.data_ptr()) for t in weights)
@@ -210,9 +229,10 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
         ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
         ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
         rows_total, sym_buffer.hidden, stream), 'quantize x')
+    rows_per_expert = rows_total // max(sym_buffer.layout.local_experts, 1)
     return _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
-        hot_rows=rows_total >= sym_buffer.layout.local_experts * 12)
+        hot_rows=rows_per_expert >= 12, dense_rows=rows_per_expert >= 20)
 
 
 def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
@@ -450,6 +470,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         use_grouped_lds=routes >= local_experts,
         sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
         hot_rows=(routes >= local_experts * 12),
+        dense_rows=(routes >= local_experts * 20),
         scatter=(
             ctypes.c_void_p(state.peer_contrib.data_ptr()),
             ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
