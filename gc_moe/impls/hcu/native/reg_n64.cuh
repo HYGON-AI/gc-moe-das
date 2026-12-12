@@ -172,7 +172,9 @@ void hcu_fp8_gemm_n64_kernel(
                                          make_uint2(bv.z, bv.w)};
 #pragma unroll
                     for (int t = 0; t < 2; ++t) {
-                        DUFragment<matrix_b, 16, 16, 32, __hip_fp8_e4m3,
+                        DUFragment<matrix_b, 16, 16, 32,
+                                   typename hcu_b_fragment<
+                                       MXFP4 || CODE4>::type,
                                    col_major> bfr;
                         *reinterpret_cast<uint2*>(bfr.x) = bf[t];
                         const int tile = s * 2 + t;

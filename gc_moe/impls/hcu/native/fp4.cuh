@@ -31,8 +31,28 @@
 //   per-channel one scale per output channel, applied by the epilogue, so the
 //              table is a constant and the kernel streams no exponents at all.
 
-#define HCU_FP4_LUT_LO 0x3C383000u   // magnitudes 0..3
-#define HCU_FP4_LUT_HI 0x4C484440u   // magnitudes 4..7
+// The 4-bit paths emit **E5M2** bytes, and the weight operand of the MMA is
+// bf8 (the mixed `fp8_bf8` variant, activations stay E4M3).  E5M2 has a 5-bit
+// exponent, so the block shift is folded with `(shift << 2)` and may span 13
+// doublings (8192x) instead of E4M3's 6 (64x); the E2M1 magnitudes need one
+// mantissa bit and E5M2 has two, so every code point is still exact and the
+// result is bit-identical to the E4M3 form.
+//
+//   magnitude  0     0.5   1.0   1.5   2.0   3.0   4.0   6.0
+//   E5M2 byte  0x00  0x38  0x3C  0x3E  0x40  0x42  0x44  0x46
+//
+// (1.5 is (15<<2)|2 = 0x3E: E5M2 keeps its mantissa LSB at bit 1, not bit 2.)
+#define HCU_FP4_LUT_LO 0x3E3C3800u   // magnitudes 0..3
+#define HCU_FP4_LUT_HI 0x46444240u   // magnitudes 4..7
+
+// Which B fragment type the 4-bit paths need: bf8 for the mixed MMA, e4m3 for
+// the FP8 path.
+template <bool W4> struct hcu_b_fragment {
+    using type = __hip_fp8_e4m3;
+};
+template <> struct hcu_b_fragment<true> {
+    using type = __hip_fp8_e5m2;
+};
 
 // ---------------------------------------------------------------- MXFP4
 // The two table halves for one 8-element fragment.  ``expo`` holds the

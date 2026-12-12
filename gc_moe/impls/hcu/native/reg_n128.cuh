@@ -145,7 +145,9 @@ __device__ __forceinline__ void hcu_n128_group(
 #pragma unroll
                         for (int t = 0; t < 2; ++t) {
                             DUFragment<matrix_b, 16, 16, 32,
-                                       __hip_fp8_e4m3, col_major> bfr;
+                                       typename hcu_b_fragment<
+                                           MXFP4 || CODE4>::type,
+                                       col_major> bfr;
                             *reinterpret_cast<uint2*>(bfr.x) = bf[t];
                             const int tile = s * 2 + t;
                             const auto old = acc[j][m][tile];

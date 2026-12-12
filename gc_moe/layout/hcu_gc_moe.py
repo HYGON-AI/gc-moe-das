@@ -216,9 +216,9 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     raw = block_scale.to(torch.int16) - 127          # [N, K/32]
     pmin = raw.min(dim=-1, keepdim=True).values      # [N, 1]
     shift = raw - pmin
-    if int(shift.max()) > 6:
+    if int(shift.max()) > 13:
         raise ValueError('MXFP4 block exponents of one channel span more than '
-                         '64x; this layout needs the shift in [0, 6]')
+                         '8192x; the E5M2 fold needs the shift in [0, 13]')
     channel_scale = torch.exp2(pmin.squeeze(-1).to(torch.float32))  # [N]
 
     if interleave_perm is not None:
@@ -248,7 +248,7 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
 
     # Shifts: 8 bytes per (K64, N64, lane), ordered
     # [K32 half 0: q0, q1, q2, q3][K32 half 1: q0..q3] with q = N32*2 + N16.
-    add = (shift * 8).to(torch.uint8)                # pre-scaled, 0..48
+    add = (shift * 4).to(torch.uint8)                # E5M2 exponent step, 0..52
     ex = add.t().contiguous().view(k // 64, 2, n // 64, 4, 16)
     ex = ex.permute(0, 2, 4, 1, 3)
     expo = ex.reshape(k // 64, n // 64, 16, 8).contiguous()
