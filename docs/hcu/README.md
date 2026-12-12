@@ -145,6 +145,29 @@ grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
 every 128-element K boundary, then applies the per-token activation scale in
 the epilogue.
 
+### K32 block scale: how the dequantisation can be done
+
+The MXFP4 path above is the K32-granularity option: one scale per 32 K elements
+per output channel.  Because that scale varies along K it cannot be factored out
+of the sum, so it has to be applied *before* the accumulator is finished.  Four
+routes were implemented and measured (single GPU, per-operand conversion cost,
+E=192, L1+L2 at 16 rows/expert):
+
+| route | where the block scale is applied | cost | verdict |
+| --- | --- | --- | --- |
+| fold into the lookup table | per fragment, `LUT + (shift << 3)` | 23 instr / 16 elements (8 of them the table rebuild) | **the floor**, used by the MXFP4 path |
+| flush the accumulator per block | after each `du_mma`, 4 FMA + 4 zero + 4 scale loads | +77..117% | rejected |
+| park the result in LDS per MMA | one 16-byte `ds_write_b128`, then read back | +13.5..21% for the store alone | rejected |
+| store pre-scaled bytes | none (the byte already holds the scale) | weight bytes double | rejected |
+
+Two facts bound the search.  A `du_mma` covers exactly one K32 block, so a
+per-block flush happens eight times per K iteration; and one lane's sixteen
+elements span two N16 columns, so a fragment pair always needs two different
+shifts - hence two table rebuilds, not one.  Folding the shift into the table
+costs 8 instructions per 16 elements and is exact (a power-of-two multiply only
+shifts the E4M3 exponent); everything that applies the scale later costs at
+least 13% of the whole kernel.
+
 `GC_MOE_HCU_CODE4=1` stores the same stream as per-channel 4-bit codes instead:
 one nibble per element holding an E2M1 code point (sign in bit 3) and a single
 scale per output channel, which the epilogue applies.  The block scales are gone,
