@@ -155,18 +155,73 @@ E=192, L1+L2 at 16 rows/expert):
 
 | route | where the block scale is applied | cost | verdict |
 | --- | --- | --- | --- |
-| fold into the lookup table | per fragment, `LUT + (shift << 3)` | 23 instr / 16 elements (8 of them the table rebuild) | **the floor**, used by the MXFP4 path |
+| fold into the lookup table | per fragment, `LUT + (shift << 2)` | 23 instr / 16 elements (8 of them the table rebuild) | **the floor**, used by the MXFP4 path |
 | flush the accumulator per block | after each `du_mma`, 4 FMA + 4 zero + 4 scale loads | +77..117% | rejected |
 | park the result in LDS per MMA | one 16-byte `ds_write_b128`, then read back | +13.5..21% for the store alone | rejected |
 | store pre-scaled bytes | none (the byte already holds the scale) | weight bytes double | rejected |
 
 Two facts bound the search.  A `du_mma` covers exactly one K32 block, so a
 per-block flush happens eight times per K iteration; and one lane's sixteen
-elements span two N16 columns, so a fragment pair always needs two different
+nibbles straddle two K32 blocks, so a fragment always needs two different
 shifts - hence two table rebuilds, not one.  Folding the shift into the table
 costs 8 instructions per 16 elements and is exact (a power-of-two multiply only
-shifts the E4M3 exponent); everything that applies the scale later costs at
+shifts the E5M2 exponent); everything that applies the scale later costs at
 least 13% of the whole kernel.
+
+A full sweep of the three schedules at every routed row count confirms the
+ladder above is already the best one for this format: L1 N64 below twelve rows
+(252.8 vs 255.7 us at eight), N128 from twelve (260.0 vs 277.7 at twelve), MT2
+from twenty (335.9 vs 512.2 at twenty), and L2 N128 throughout (134.9 vs 157.4
+at two).  So the remaining gap is inside the fold, not in the schedule.
+
+## Why the fold cannot be made cheaper
+
+A table costs four instructions: one `v_perm` to broadcast the shift into every
+byte, one `v_and 0xffffff00` to hold the magnitude-0 entry at zero, and one add
+per table word.  A fragment needs two tables, so eight instructions per sixteen
+elements is the minimum, and every alternative measured or reasoned about is at
+or above it: re-adding the shift after the permute needs four masks instead of
+two; a sixteen-entry table cannot be indexed by a permute; pre-broadcasting the
+shift at pack time quadruples the exponent stream; swapping which word holds the
+zero entry keeps the count.
+
+Dropping the mask is unsafe, which is worth recording because it looks free: the
+zero entry would then become `4 * shift`, i.e. `2^(shift - 15)` against a block
+scale of `2^(pmin + shift)`, so the error is `2^(-15 - pmin)` of the scale.  That
+is 0.4% for a typical channel (`pmin = -7`) but 50% once `pmin` reaches the
+packer's -14 clamp - as large as the first non-zero code.
+
+The cost is measurable: with a diagnostic build whose table is constant (the
+exponent load kept alive) the fold is worth 12..15% of the kernel, and the
+achieved weight bandwidth drops from 93% of the peak to 79%.  At 16 rows/expert
+the N128 kernel moves 393 MB in 262.5 us (1496 GB/s) where the per-channel
+format moves 375 MB in 213.3 us (1759 GB/s); removing the fold restores 1698
+GB/s.
+
+Experiments that were tried and rejected, so they are not repeated:
+
+| experiment | result |
+| --- | --- |
+| share one shift across the K64 pair | -10% (L1 260 -> 235 us at 12 rows), but the block scale becomes K64 |
+| eight warps per CTA | +3.6..11.7% slower, and L2 cannot use it at all (K=2304 is 72 K32 blocks and 72 % 16 != 0) |
+| three CTAs per CU (register budget 83) | +16.4% slower |
+| force two CTAs per CU at N128 (`launch_bounds(..., 2)`) | no change at 12-16 rows, spills at MT2 |
+
+The warp-count result is worth keeping because the answer is not the obvious one:
+eight warps leaves the kernel at 117 VGPR with no spills and the same instruction
+count per iteration, and it doubles the resident waves at N128 (4 -> 8, since
+130 VGPR only fits one four-warp CTA), yet it is slower.  What it changes is the
+CTA granularity - two independent four-warp CTAs become one eight-warp CTA that
+has to meet at every LDS phase barrier - and the shared-memory footprint
+(`partial[WARPS][16 * 64]`, 16 -> 32 KB per CTA).  Going the other way (capping
+the register budget to fit three CTAs) is much worse, so the kernel is limited by
+per-warp memory-level parallelism, not by the number of resident warps: the
+118-VGPR four-warp point with two CTAs per CU is a local optimum.
+
+K32 granularity therefore costs a fixed ~15% of the 4-bit kernel's achieved
+bandwidth on this chip; the only way to avoid it is a coarser block scale, which
+is precisely what `GC_MOE_HCU_CODE4=1` does by moving the scale to the output
+channel and making the table constant.
 
 `GC_MOE_HCU_CODE4=1` stores the same stream as per-channel 4-bit codes instead:
 one nibble per element holding an E2M1 code point (sign in bit 3) and a single
@@ -188,9 +243,10 @@ channel either way.
 instead of requantising them to FP8: one E2M1 nibble per element plus the
 UE8M0 block scale per 32 K, which halves the weight bytes.  The kernel
 converts at load time; the conversion is exact because a power-of-two block
-scale only shifts the E4M3 exponent, and the packer picks one power of two per
-output channel so the folded exponent lands in [0, 6] and the byte-wise add
-cannot carry.  A lane loads 16 nibble bytes per (N32, K64) block, covering two
+scale only shifts the exponent of the emitted byte, the packer picks one power
+of two per output channel so the folded exponent lands in [0, 13], and the
+bytes are E5M2 (`bf8`) so a shift of up to 8192x cannot saturate or carry.
+A lane loads 16 nibble bytes per (N32, K64) block, covering two
 consecutive K32 slices, so the weight request count per K iteration is the
 same as FP8 and only the bytes halve.  The tile ladder differs from FP8
 because the kernels end up conversion-bound rather than bandwidth-bound: L2

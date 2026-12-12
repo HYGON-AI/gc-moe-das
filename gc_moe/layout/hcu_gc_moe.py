@@ -588,22 +588,6 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
             (w2_codes.view(experts, hidden, intermediate), w2_scales))
 
 
-def pack_native_weights_from_u4(l1_pair, l2_pair):
-    """Pack signed INT4 codes into K-contiguous bytes for the HIP kernel.
-
-    Byte ``k // 2`` stores the even-K code in the high nibble and the odd-K
-    code in the low nibble.  The HIP GEMM sign-extends each nibble.
-    """
-    def _pack(pair):
-        codes, scale = pair
-        even = codes[..., 0::2] & 0x0F
-        odd = codes[..., 1::2] & 0x0F
-        packed = ((even << 4) | odd).to(torch.uint8).contiguous()
-        return packed, scale.contiguous()
-
-    return (_pack(l1_pair), _pack(l2_pair))
-
-
 def transform_weights_for_gc_moe_hcu(l1_weights, l2_weights, activation='swiglu',
                                      *, routed_precision=None, routed_fp8=None):
     """Pack routed MXFP4 weights into the HCU W4A8 HIPC layout.

@@ -179,7 +179,6 @@ def reference_routed_grouped(tokens, x, ids, weights, w1_tiled, s1,
 
 
 _CODE4_MAG = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_CODE4_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
 def code4_weight(pair, e):
