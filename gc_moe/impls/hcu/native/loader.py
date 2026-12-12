@@ -164,6 +164,40 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_gemm_l1_n128_hybrid.argtypes = list(
         library.hcu_gemm_l1_lds.argtypes)
     library.hcu_gemm_l1_n128_hybrid.restype = ctypes.c_int
+    # Per-channel 4-bit entries: same signatures as the FP8 kernels (one nibble
+    # stream + one scale per output channel).
+    for _name in ('hcu_gemm_l1_n64_code4', 'hcu_gemm_l1_n128_code4',
+                  'hcu_gemm_l1_n128_mt2_code4'):
+        getattr(library, _name).argtypes = list(library.hcu_gemm_l1_lds.argtypes)
+        getattr(library, _name).restype = ctypes.c_int
+    for _name in ('hcu_gemm_l2_n64_code4', 'hcu_gemm_l2_n128_code4',
+                  'hcu_gemm_l2_n128_mt2_code4'):
+        getattr(library, _name).argtypes = list(library.hcu_gemm_l2.argtypes)
+        getattr(library, _name).restype = ctypes.c_int
+    library.hcu_gemm_l2_n64_code4_scatter.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int]
+    library.hcu_gemm_l2_n64_code4_scatter.restype = ctypes.c_int
+    # Per-channel 4-bit entries: same signatures as the FP8 kernels (one nibble
+    # stream + one scale per output channel).
+    for _name in ('hcu_gemm_l1_n64_code4', 'hcu_gemm_l1_n128_code4',
+                  'hcu_gemm_l1_n128_mt2_code4'):
+        getattr(library, _name).argtypes = list(library.hcu_gemm_l1_lds.argtypes)
+        getattr(library, _name).restype = ctypes.c_int
+    for _name in ('hcu_gemm_l2_n64_code4', 'hcu_gemm_l2_n128_code4',
+                  'hcu_gemm_l2_n128_mt2_code4'):
+        getattr(library, _name).argtypes = list(library.hcu_gemm_l2.argtypes)
+        getattr(library, _name).restype = ctypes.c_int
+    library.hcu_gemm_l2_n64_code4_scatter.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int]
+    library.hcu_gemm_l2_n64_code4_scatter.restype = ctypes.c_int
     library.hcu_fp8_gemm_grouped.argtypes = list(library.hcu_fp8_gemm.argtypes)
     library.hcu_fp8_gemm_grouped.restype = ctypes.c_int
     library.hcu_fp8_gemm_grouped_lds.argtypes = list(library.hcu_fp8_gemm.argtypes)

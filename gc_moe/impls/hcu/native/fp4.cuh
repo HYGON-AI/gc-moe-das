@@ -1,21 +1,17 @@
 #pragma once
 
-// MXFP4 (E2M1 codes + one UE8M0 scale per 32 K elements) to FP8 E4M3.
+// MXFP4 (E2M1 codes + one UE8M0 scale per 32 K elements) and per-channel 4-bit
+// codes, both to FP8 E4M3.
 //
 // E2M1 has a single mantissa bit, so every one of its eight magnitudes is
 // representable in E4M3 without rounding; the byte table is
 //
-//   mag   0     1     2     3     4     5     6     7
+//   code  0     1     2     3     4     5     6     7
 //         0.0   0.5   1.0   1.5   2.0   3.0   4.0   6.0
 //   0x00  0x30  0x38  0x3C  0x40  0x44  0x48  0x4C
 //
-// Multiplying by the UE8M0 block scale 2^(e-127) only shifts the E4M3 exponent
-// field, so it is a per-byte add of ((e - 127) << 3).  The shift is folded into
-// the lookup table instead of the converted bytes: the permute then emits the
-// final bytes and there is no second pass over the output.  The zero entry must
-// stay zero (0 * 2^s == 0), so only the three non-zero bytes of the low half of
-// the table are offset.  The packer stores the shift *pre-scaled* by 8, so the
-// kernel never shifts it.
+// and the sign is bit 3 of the code, so negative codes use the same eight
+// magnitudes plus 0x80 (code 8 -> 0x80 = -0, code 15 -> 0xCC = -6).
 //
 // NIBBLE LAYOUT (packer and kernel must agree): per (N32 block, K64 block) a
 // lane owns 16 bytes holding two consecutive K32 blocks,
@@ -27,14 +23,18 @@
 // the high nibbles, so a 32-bit word splits into two ordered quads and the two
 // sign bits of a byte are at bit 3 (low element) and bit 7 (high element).
 //
-// The packer also guarantees the folded exponent stays in [0, 6] (one power of
-// two per output channel), which keeps every byte inside the E4M3 normals and
-// makes the byte-wise add carry-free.  Zero magnitudes keep their sign, so -0
-// stays 0x80.
+// Two scale schemes are supported:
+//
+//   MXFP4      the source block scale stays per 32 K elements and is folded
+//              into the lookup table per fragment (a power-of-two multiply
+//              only shifts the E4M3 exponent, so the fold is a byte-wise add).
+//   per-channel one scale per output channel, applied by the epilogue, so the
+//              table is a constant and the kernel streams no exponents at all.
 
 #define HCU_FP4_LUT_LO 0x3C383000u   // magnitudes 0..3
 #define HCU_FP4_LUT_HI 0x4C484440u   // magnitudes 4..7
 
+// ---------------------------------------------------------------- MXFP4
 // The two table halves for one 8-element fragment.  ``expo`` holds the
 // pre-scaled block shifts of this fragment's two N16 tiles in bytes 0 and 1, so
 // ``IDX`` picks one and a single v_perm broadcasts it into every byte.  A
@@ -49,8 +49,7 @@ __device__ __forceinline__ uint2 hcu_fp4x8_table(unsigned expo) {
 }
 
 // Sixteen nibbles (one uint2 = the two 8-byte B fragments of one K32 half per
-// N32 block) -> one uint4 of E4M3 bytes.  ``expo`` carries this fragment pair's
-// two block shifts in bytes 0 and 1.
+// N32 block) -> one uint4 of E4M3 bytes, block scale folded in.
 //
 // v_perm_b32 indexes with the low FOUR bits of each selector byte (8..15 read
 // as zero, above that 0xFF), so the selectors are masked down to the three
@@ -80,5 +79,44 @@ __device__ __forceinline__ uint4 hcu_fp4x16_to_fp8x16(const uint2& packed,
     r.z |= (unsigned)(shifted >> 32) & 0x80808080u;
     r.y |= (unsigned)x & 0x80808080u;
     r.w |= (unsigned)(x >> 32) & 0x80808080u;
+    return r;
+}
+
+// ---------------------------------------------------------------- per-channel
+// One scale per output channel (applied by the epilogue), so the table is a
+// constant and there is no per-fragment shift: sixteen nibbles -> sixteen E4M3
+// bytes with four permutes, six selector ops and the sign insertion.
+__device__ __forceinline__ uint4 hcu_code4x16_to_fp8x16(const uint2& packed) {
+    const unsigned x0 = packed.x;
+    const unsigned x1 = packed.y;
+
+    const unsigned m0 = x0 & 0x07070707u;          // low-nibble magnitudes
+    const unsigned h0 = (x0 >> 4) & 0x07070707u;   // high-nibble magnitudes
+    const unsigned m1 = x1 & 0x07070707u;
+    const unsigned h1 = (x1 >> 4) & 0x07070707u;
+
+    uint4 r;
+    // v_perm_b32: selector bytes 0..3 read the second operand, 4..7 the first.
+    asm volatile("v_perm_b32 %0, %1, %2, %3"
+                 : "=v"(r.x) : "v"((unsigned)HCU_FP4_LUT_HI),
+                   "v"((unsigned)HCU_FP4_LUT_LO), "v"(m0));
+    asm volatile("v_perm_b32 %0, %1, %2, %3"
+                 : "=v"(r.y) : "v"((unsigned)HCU_FP4_LUT_HI),
+                   "v"((unsigned)HCU_FP4_LUT_LO), "v"(h0));
+    asm volatile("v_perm_b32 %0, %1, %2, %3"
+                 : "=v"(r.z) : "v"((unsigned)HCU_FP4_LUT_HI),
+                   "v"((unsigned)HCU_FP4_LUT_LO), "v"(m1));
+    asm volatile("v_perm_b32 %0, %1, %2, %3"
+                 : "=v"(r.w) : "v"((unsigned)HCU_FP4_LUT_HI),
+                   "v"((unsigned)HCU_FP4_LUT_LO), "v"(h1));
+
+    // One 64-bit shift carries both low-nibble signs to bit 7; the high-nibble
+    // signs are already bit 7.
+    const unsigned long long x = ((unsigned long long)x1 << 32) | x0;
+    const unsigned long long shifted = x << 4;
+    r.x |= (unsigned)shifted & 0x80808080u;
+    r.z |= (unsigned)(shifted >> 32) & 0x80808080u;
+    r.y |= x0 & 0x80808080u;
+    r.w |= x1 & 0x80808080u;
     return r;
 }

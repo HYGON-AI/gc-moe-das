@@ -8,7 +8,7 @@
 //
 // Eight independent du_mma chains per warp (4 N16 tiles x KPAR2).
 template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false,
-          bool MXFP4 = false>
+          bool MXFP4 = false, bool CODE4 = false>
 __global__ __launch_bounds__(64 * WARPS)
 void hcu_fp8_gemm_n64_kernel(
         const __hip_fp8_e4m3* x, const float* x_scale,
@@ -57,8 +57,9 @@ void hcu_fp8_gemm_n64_kernel(
         reinterpret_cast<const unsigned char*>(w) +
         ((int64_t)e * nt32 + (g << 1)) * ktpairs * 1024 + (int64_t)lane * 16;
     const unsigned char* const xlane =
-        w_expo + (int64_t)e * ktpairs * n64 * 128 + (int64_t)g * 128 +
-        (int64_t)(lane & 15) * 8;
+        MXFP4 ? w_expo + (int64_t)e * ktpairs * n64 * 128 + (int64_t)g * 128 +
+                    (int64_t)(lane & 15) * 8
+              : nullptr;
 #endif
     __shared__ float partial[WARPS][16 * 64];
 
@@ -77,7 +78,8 @@ void hcu_fp8_gemm_n64_kernel(
             x + (int64_t)arow * K + (int64_t)kbase0 * 32 + frag_col;
         const unsigned char* w0p = wlane + (int64_t)(kbase0 >> 1) * 1024;
         const unsigned char* w1p = w0p + (int64_t)ktpairs * 1024;
-        const unsigned char* xp = xlane + (int64_t)(kbase0 >> 1) * n64 * 128;
+        const unsigned char* xp =
+            MXFP4 ? xlane + (int64_t)(kbase0 >> 1) * n64 * 128 : nullptr;
 #endif
         for (int kg = 0; kg < kiters; ++kg, kbase += kstep) {
             uint4 b[KPAR][2];
@@ -99,28 +101,35 @@ void hcu_fp8_gemm_n64_kernel(
                 hcu_buf_load16(b[j][1], res_b, boff + (blk1 - blk0));
             }
 #else
-            if constexpr (MXFP4) {
-                // KPAR fragments are two consecutive K32 blocks, so one 16-byte
-                // load per N32 block covers both and one 8-byte load covers the
-                // eight block shifts of the iteration: four 16-byte requests
-                // become two, and eight byte loads become one.
-                static_assert(KPAR == 2, "MXFP4 needs KPAR == 2");
+            if constexpr (MXFP4 || CODE4) {
+                // KPAR fragments are two consecutive K32 blocks, so one
+                // 16-byte load per N32 block covers both.
+                static_assert(KPAR == 2, "4-bit weights need KPAR == 2");
                 const uint4 w0 = *reinterpret_cast<const uint4*>(w0p);
                 const uint4 w1 = *reinterpret_cast<const uint4*>(w1p);
-                // ex.x = the four shifts of K32 half 0 (N32 block 0 tile 0/1
-                // then block 1 tile 0/1), ex.y = the same for half 1.  The two
-                // shifts a fragment needs are adjacent, so the low/high 16 bits
-                // are handed over as they are - the broadcast permute only reads
-                // bytes 0 and 1.
-                const uint2 ex = *reinterpret_cast<const uint2*>(xp);
-                b[0][0] = hcu_fp4x16_to_fp8x16(
-                    make_uint2(w0.x, w0.y), ex.x);
-                b[0][1] = hcu_fp4x16_to_fp8x16(
-                    make_uint2(w1.x, w1.y), ex.x >> 16);
-                b[1][0] = hcu_fp4x16_to_fp8x16(
-                    make_uint2(w0.z, w0.w), ex.y);
-                b[1][1] = hcu_fp4x16_to_fp8x16(
-                    make_uint2(w1.z, w1.w), ex.y >> 16);
+                if constexpr (CODE4) {
+                    // Per-channel 4-bit codes: constant table, channel scale in
+                    // the epilogue, no exponent stream at all.
+                    b[0][0] = hcu_code4x16_to_fp8x16(make_uint2(w0.x, w0.y));
+                    b[0][1] = hcu_code4x16_to_fp8x16(make_uint2(w1.x, w1.y));
+                    b[1][0] = hcu_code4x16_to_fp8x16(make_uint2(w0.z, w0.w));
+                    b[1][1] = hcu_code4x16_to_fp8x16(make_uint2(w1.z, w1.w));
+                } else {
+                    // ex.x = the four shifts of K32 half 0 (N32 block 0 tile 0/1
+                    // then block 1 tile 0/1), ex.y = the same for half 1.  The
+                    // two shifts a fragment needs are adjacent, so the low/high
+                    // 16 bits are handed over as they are - the broadcast permute
+                    // only reads bytes 0 and 1.
+                    const uint2 ex = *reinterpret_cast<const uint2*>(xp);
+                    b[0][0] = hcu_fp4x16_to_fp8x16(
+                        make_uint2(w0.x, w0.y), ex.x);
+                    b[0][1] = hcu_fp4x16_to_fp8x16(
+                        make_uint2(w1.x, w1.y), ex.x >> 16);
+                    b[1][0] = hcu_fp4x16_to_fp8x16(
+                        make_uint2(w0.z, w0.w), ex.y);
+                    b[1][1] = hcu_fp4x16_to_fp8x16(
+                        make_uint2(w1.z, w1.w), ex.y >> 16);
+                }
 #pragma unroll
                 for (int j = 0; j < KPAR; ++j) {
                     a[j] = *reinterpret_cast<const uint2*>(ap + j * 32);
@@ -176,7 +185,7 @@ void hcu_fp8_gemm_n64_kernel(
             ap += kstep * 32;
             w0p += (kstep >> 1) * 1024;
             w1p += (kstep >> 1) * 1024;
-            xp += (kstep >> 1) * 2 * N;
+            if constexpr (MXFP4) xp += (kstep >> 1) * 2 * N;
 #endif
         }
 
@@ -259,7 +268,7 @@ void hcu_fp8_gemm_n64_kernel(
 }
 
 template <bool FUSE_L1, int WARPS, int KPAR, bool SCATTER = false,
-          bool MXFP4 = false>
+          bool MXFP4 = false, bool CODE4 = false>
 static int hcu_fp8_gemm_n64_launch(
         const void* x, const void* x_scale, const void* w, const void* w_scale,
         const void* offsets, void* out, int experts, int k, int n, float clamp,
@@ -274,12 +283,12 @@ static int hcu_fp8_gemm_n64_launch(
 #if HCU_BUF_LOAD
     if constexpr (MXFP4) return 2;   // MUBUF weight loads are FP8 only
 #endif
-    if constexpr (MXFP4) {
+    if constexpr (MXFP4 || CODE4) {
         // The paired packing needs an even number of K32 blocks per expert.
         if ((k & 63) || (k >> 5) < WARPS * KPAR) return 2;
     }
     const dim3 grid(n / 64, experts);
-    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER, MXFP4>
+    hcu_fp8_gemm_n64_kernel<FUSE_L1, WARPS, KPAR, SCATTER, MXFP4, CODE4>
         <<<grid, 64 * WARPS, 0, stream>>>(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
@@ -356,4 +365,36 @@ extern "C" int hcu_gemm_l2_n64_mxfp4_scatter(
         (__hip_bfloat16* const*)peers, (const int32_t*)route_src,
         (const int32_t*)route_token, (const int32_t*)route_slot, owner,
         capacity, topk, (const unsigned char*)wx);
+}
+
+// Per-channel 4-bit entries: the weight pointer is the nibble stream and the
+// single scale per output channel rides in ``ws``, so the signature matches the
+// FP8 one.
+extern "C" int hcu_gemm_l1_n64_code4(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n, float clamp,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n64_launch<true, 4, 2, false, false, true>(
+        x, xs, w, ws, off, out, e, k, n, clamp, stream);
+}
+
+extern "C" int hcu_gemm_l2_n64_code4(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream) {
+    return hcu_fp8_gemm_n64_launch<false, 4, 2, false, false, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream);
+}
+
+extern "C" int hcu_gemm_l2_n64_code4_scatter(
+        const void* x, const void* xs, const void* w, const void* ws,
+        const void* off, void* out, int e, int k, int n,
+        hipStream_t stream, void* peers, const void* route_src,
+        const void* route_token, const void* route_slot, int owner,
+        int capacity, int topk) {
+    return hcu_fp8_gemm_n64_launch<false, 4, 2, true, false, true>(
+        x, xs, w, ws, off, out, e, k, n, 0.0f, stream,
+        (__hip_bfloat16* const*)peers, (const int32_t*)route_src,
+        (const int32_t*)route_token, (const int32_t*)route_slot, owner,
+        capacity, topk);
 }

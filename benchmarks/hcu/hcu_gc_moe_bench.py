@@ -62,7 +62,9 @@ def main(*, routed_precision, shared=False):
         # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        if mxfp4_enabled():
+        if code4_enabled():
+            packed = pack_hcu_code4_weights(routed[0], routed[1])
+        elif mxfp4_enabled():
             packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
         else:
             packed = pack_hcu_weights_from_u4((codes1, scales1),

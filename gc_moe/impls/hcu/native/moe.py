@@ -38,6 +38,12 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # and the smaller register footprint gives more waves in flight.  Grouped
     # FP8 weights carry FP32 K128 scales and use the per-group accumulator.
     mxfp4 = len(l1_weights) == 3      # (nibbles, exponent shifts, scale)
+    # Per-channel 4-bit codes: one nibble stream plus one scale per channel, so
+    # the tuple has two entries and half the bytes of the FP8 path.
+    code4 = (not mxfp4 and len(l1_weights) == 2
+             and l1_weights[0].element_size() == 1
+             and l1_weights[0].numel() * 2
+             == local_experts * (2 * intermediate) * hidden)
     # The MXFP4 exponent array is also 3-D, so it must not look like the
     # grouped FP8 scale layout.
     grouped = l1_weights[1].dim() == 3 and not mxfp4
@@ -127,8 +133,8 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                 l1_gemm = lib.hcu_gemm_l1
                 l2_gemm = plain_gemm
 
-    if mxfp4:
-        # MXFP4 weights: the paired 16-byte stream halves the weight bytes, so
+    if mxfp4 or code4:
+        # 4-bit weights: the paired 16-byte stream halves the weight bytes, so
         # the tile optimum moves away from the FP8 ladder.  Measured per expert
         # row count (N64 / N128 / N128-MT2 sweep):
         #   L2 takes N128 from the first row - it halves the activation re-reads
@@ -137,21 +143,22 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         #   fragment feeds both
         if grouped or not fused_l1:
             raise ValueError(
-                'MXFP4 routed weights need the fused register path')
+                '4-bit routed weights need the fused register path')
+        sfx = '_mxfp4' if mxfp4 else '_code4'
         mx_n128 = (ntile_env != '64' and (hidden % 128) == 0
                    and (intermediate % 64) == 0 and (hidden & 31) == 0)
         if mx_n128 and dense_rows and mtile != '1':
-            l1_gemm = lib.hcu_gemm_l1_n128_mt2_mxfp4
-            l2_gemm = lib.hcu_gemm_l2_n128_mt2_mxfp4
+            l1_gemm = getattr(lib, 'hcu_gemm_l1_n128_mt2' + sfx)
+            l2_gemm = getattr(lib, 'hcu_gemm_l2_n128_mt2' + sfx)
         elif mx_n128 and hot_rows:
-            l1_gemm = lib.hcu_gemm_l1_n128_mxfp4
-            l2_gemm = lib.hcu_gemm_l2_n128_mxfp4
+            l1_gemm = getattr(lib, 'hcu_gemm_l1_n128' + sfx)
+            l2_gemm = getattr(lib, 'hcu_gemm_l2_n128' + sfx)
         elif mx_n128:
-            l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
-            l2_gemm = lib.hcu_gemm_l2_n128_mxfp4
+            l1_gemm = getattr(lib, 'hcu_gemm_l1_n64' + sfx)
+            l2_gemm = getattr(lib, 'hcu_gemm_l2_n128' + sfx)
         else:
-            l1_gemm = lib.hcu_gemm_l1_n64_mxfp4
-            l2_gemm = lib.hcu_gemm_l2_n64_mxfp4
+            l1_gemm = getattr(lib, 'hcu_gemm_l1_n64' + sfx)
+            l2_gemm = getattr(lib, 'hcu_gemm_l2_n64' + sfx)
 
     def _wt(weights):
         return tuple(ctypes.c_void_p(t.data_ptr()) for t in weights)
@@ -203,6 +210,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     if fused_scatter:
         if mxfp4:
             l2_gemm = lib.hcu_gemm_l2_n64_mxfp4_scatter
+        elif code4:
+            fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64_code4
+            if fused_scatter:
+                l2_gemm = lib.hcu_gemm_l2_n64_code4_scatter
         else:
             fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64
             if fused_scatter:

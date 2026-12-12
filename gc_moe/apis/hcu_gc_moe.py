@@ -53,8 +53,13 @@ def _routed_weight(pair, experts, n, k, device, backend):
     packed, scale = pair
     if backend == 'native':
         if packed.dtype not in (torch.uint8, torch.float8_e4m3fn):
-            raise ValueError('native routed weights need FP8 bytes')
-        check_tensor(packed, (experts, n, k), packed.dtype, device)
+            raise ValueError('native routed weights need byte weights')
+        if packed.dtype == torch.uint8 and packed.numel() == experts * n * k // 2:
+            # Per-channel 4-bit codes: one nibble per element, the channel scale
+            # in `scale` below.
+            pass
+        else:
+            check_tensor(packed, (experts, n, k), packed.dtype, device)
     else:
         # DeepGEMM owns the byte layout: W4A8 packs two nibbles per byte
         # ([E, N, K/2]) while the FP8 (W8A8) pack keeps one byte per element in

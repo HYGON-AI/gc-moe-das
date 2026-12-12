@@ -145,6 +145,22 @@ grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
 every 128-element K boundary, then applies the per-token activation scale in
 the epilogue.
 
+`GC_MOE_HCU_CODE4=1` stores the same stream as per-channel 4-bit codes instead:
+one nibble per element holding an E2M1 code point (sign in bit 3) and a single
+scale per output channel, which the epilogue applies.  The block scales are gone,
+so the kernel's lookup table is a constant - no per-fragment shift to fold and no
+exponent stream to load - and the conversion drops from 23 to 15 instructions per
+sixteen elements.  The nibble geometry is identical to the MXFP4 one (16 bytes
+per lane per (N32, K64) block), so both formats share the tile ladder.
+
+The per-channel clip scale is chosen per output channel to minimise the actual
+requantisation error rather than by fitting amax to the largest code point: with
+eight E2M1 magnitudes the error-optimal clip sits near two standard deviations
+(`amax/k`, k around 10..13 for Gaussian weights) instead of at amax (k = 6).
+That is a pack-time search over a dozen candidates and cuts the weight error
+about 5x at zero cost in the kernel - same codebook, same table, one scale per
+channel either way.
+
 `GC_MOE_HCU_MXFP4=1` keeps the routed weights in their source MXFP4 form
 instead of requantising them to FP8: one E2M1 nibble per element plus the
 UE8M0 block scale per 32 K, which halves the weight bytes.  The kernel

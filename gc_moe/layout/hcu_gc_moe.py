@@ -255,6 +255,113 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     return nibbles, expo, channel_scale.contiguous()
 
 
+def code4_enabled() -> bool:
+    """Whether the native backend stores the routed weights as per-channel
+    4-bit codes (one scale per output channel, no per-block exponent)."""
+    return os.environ.get('GC_MOE_HCU_CODE4') == '1'
+
+
+def _tile_code4(nib, n, k):
+    """Sign-magnitude nibbles ``[N, K]`` -> the 16-byte lane-paired stream.
+
+    Same geometry as the MXFP4 packing: per (N32, K64) block a lane owns 16
+    bytes holding two consecutive K32 slices, 4 bytes per N16 tile.
+    """
+    if (k // 32) & 1:
+        raise ValueError('4-bit weights need K divisible by 64')
+    tiled = _tile_fp8_weight_reg(nib.view(torch.uint8), n, k)
+    quad = tiled.reshape(n // 32, 2, 16, k // 32, 4, 2, 4)
+    packed = (quad[..., 0, :] | (quad[..., 1, :] << 4)).reshape(
+        n // 32, 2, 16, k // 32, 16)
+    lanes = packed.reshape(n // 32, k // 32, 64, 8)
+    pairs = lanes.reshape(n // 32, k // 64, 2, 64, 8)
+    return pairs.permute(0, 1, 3, 2, 4).reshape(
+        n // 32, k // 64, 64, 16).contiguous()
+
+
+_E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+# Candidate clip levels for the per-channel scale, expressed as amax/k.  With
+# eight E2M1 code points the MSE-optimal clip sits near 2 sigma, i.e. k around
+# 10..13 for Gaussian weights, not at amax (k = 6).  The scale is picked per
+# output channel by minimising the actual requantisation error, which cuts the
+# weight error by about 5x at zero cost in the kernel (same codebook, same
+# table, one scale per channel either way).
+_E2M1_CLIP_K = (5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0)
+
+
+def code4_quantize(weight):
+    """Per-channel 4-bit E2M1 quantisation of ``[N, K]`` FP32 weights.
+
+    Returns ``(nibble [N, K] uint8 sign-magnitude, scale [N] float32)`` with the
+    per-channel clip scale chosen to minimise the requantisation error.
+    """
+    bounds = torch.tensor(_E2M1_BOUNDS, device=weight.device)
+    mag_tab = torch.tensor(
+        (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=weight.device)
+    amax = weight.abs().amax(dim=-1).clamp_min(1e-10)
+    best_scale = best_err = None
+    for k in _E2M1_CLIP_K:
+        scale = amax / k
+        q = weight / scale.unsqueeze(1)
+        code = torch.bucketize(q.abs(), bounds)
+        deq = mag_tab[code] * torch.where(q < 0, -1.0, 1.0) * scale.unsqueeze(1)
+        err = ((weight - deq) ** 2).sum(dim=-1)
+        if best_err is None:
+            best_scale, best_err = scale, err
+            best_code, best_sign = code, (q < 0)
+        else:
+            m = err < best_err
+            best_scale = torch.where(m, scale, best_scale)
+            best_err = torch.where(m, err, best_err)
+            best_code = torch.where(m.unsqueeze(1), code, best_code)
+            best_sign = torch.where(m.unsqueeze(1), q < 0, best_sign)
+    nib = (best_code.to(torch.uint8) | (best_sign.to(torch.uint8) << 3))
+    return nib, best_scale.contiguous()
+
+
+def _pack_code4_matrix(codes, scale, interleave_perm=None):
+    """``(E2M1 code [N, K/2], UE8M0 [N, K/32])`` source pair -> one expert's
+    per-channel 4-bit codes and scale."""
+    weight = dequantize_mxfp4(codes.unsqueeze(0), scale.unsqueeze(0))[0]
+    nib, ch = code4_quantize(weight)
+    if interleave_perm is not None:
+        nib = nib[interleave_perm]
+        ch = ch[interleave_perm]
+    return _tile_code4(nib, nib.shape[0], nib.shape[1]), ch.contiguous()
+
+
+def pack_hcu_code4_weights(l1_pair, l2_pair):
+    """Pack per-channel 4-bit E2M1 codes for the native kernels.
+
+    ``l1_pair``/``l2_pair`` are the API-level MXFP4 pairs ``(nibbles
+    [E, N, K/2], UE8M0 [E, N, K/32])``; the block scales are replaced by one
+    scale per output channel, which is what lets the kernel use a constant
+    lookup table (no per-block shift) and no exponent stream.
+    """
+    experts = l1_pair[0].shape[0]
+    rows = l1_pair[0].shape[1]
+    hidden = l1_pair[0].shape[-1] * 2
+    intermediate = l2_pair[0].shape[-1] * 2
+    dev = l1_pair[0].device
+    perm = (_gate_up_perm(rows, 8) if experts >= 8
+            else _gate_up_perm(rows, 16)).to(dev)
+    w1 = torch.empty((experts, rows // 32, hidden // 64, 64, 16),
+                     dtype=torch.uint8, device=dev)
+    w1_s = torch.empty((experts, rows), dtype=torch.float32, device=dev)
+    w2 = torch.empty((experts, hidden // 32, intermediate // 64, 64, 16),
+                     dtype=torch.uint8, device=dev)
+    w2_s = torch.empty((experts, hidden), dtype=torch.float32, device=dev)
+    for e in range(experts):
+        nib, ch = _pack_code4_matrix(l1_pair[0][e], l1_pair[1][e], perm)
+        w1[e].copy_(nib)
+        w1_s[e].copy_(ch)
+        nib, ch = _pack_code4_matrix(l2_pair[0][e], l2_pair[1][e])
+        w2[e].copy_(nib)
+        w2_s[e].copy_(ch)
+    return ((w1.view(experts, rows, hidden // 2), w1_s),
+            (w2.view(experts, hidden, intermediate // 2), w2_s))
+
+
 def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
     """Pack the routed weights for the MXFP4 native path.
 
