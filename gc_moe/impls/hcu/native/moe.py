@@ -419,6 +419,35 @@ def _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, s
         stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
 
 
+_PHASE_ENABLED = os.environ.get('GC_MOE_HCU_PHASE_TIME') == '1'
+_PHASE_STAMPS = []
+
+
+def _phase(name):
+    """Record a CUDA event for the stage that just finished (debug only)."""
+    if not _PHASE_ENABLED:
+        return
+    ev = torch.cuda.Event(enable_timing=True)
+    ev.record()
+    _PHASE_STAMPS.append((name, ev))
+
+
+def _phase_dump(tokens):
+    if not _PHASE_ENABLED or len(_PHASE_STAMPS) < 2:
+        return
+    torch.cuda.synchronize()
+    prev = _PHASE_STAMPS[0][1]
+    parts = []
+    last = prev
+    for name, ev in _PHASE_STAMPS[1:]:
+        parts.append(f'{name}={prev.elapsed_time(ev) * 1000:.1f}')
+        prev = last = ev
+    total = _PHASE_STAMPS[0][1].elapsed_time(last) * 1000
+    _PHASE_STAMPS.clear()
+    print(f'  [phase t={tokens}] ' + ' '.join(parts) + f' total={total:.1f}',
+          flush=True)
+
+
 def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     state = sym_buffer._ipc_state
     ranks = sym_buffer.layout.ranks
@@ -439,6 +468,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     # The id exchange therefore overlaps the quantization, and the activation
     # pull waits per source only.
     state.epoch += 1
+    _phase('start')
     if tokens:
         _check(lib, lib.hcu_quantize_rows_fp8_ids(
             ctypes.c_void_p(sym_buffer.x.data_ptr()),
@@ -455,8 +485,10 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(state.flags.data_ptr()), state.epoch, stream),
             'publish empty ids')
 
+    _phase('quant_ids')
     counts = sym_buffer._native_route_counts
     offsets = sym_buffer._native_route_offsets
+    _phase('route')
     _check(lib, lib.hcu_route_build(
         ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
         ctypes.c_void_p(state.flags.data_ptr()),
@@ -470,6 +502,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         ctypes.c_void_p(state.peer_flags.data_ptr()),
         tokens * topk, state.epoch, stream), 'route build')
 
+    _phase('dispatch')
     _check(lib, lib.hcu_dispatch_rows_fp8(
         ctypes.c_void_p(state.peer_x.data_ptr()),
         ctypes.c_void_p(state.peer_xs.data_ptr()),
@@ -482,6 +515,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         max_routes, hidden, ctypes.c_void_p(state.peer_flags.data_ptr()),
         state.epoch, stream), 'gather rows')
 
+    _phase('l1')
     routes = tokens * topk
     down = _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
@@ -497,6 +531,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
             rank, capacity, topk))
 
+    _phase('quant_mid_l2')
     if down is not None:
         _check(lib, lib.hcu_scatter_contrib(
             ctypes.c_void_p(state.peer_contrib.data_ptr()),
@@ -507,11 +542,13 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             ctypes.c_void_p(offsets.data_ptr()),
             local_experts, rank, capacity, topk, hidden, max_routes, stream),
             'scatter')
+    _phase('scatter')
     _check(lib, lib.hcu_wait_done(
         ctypes.c_void_p(state.flags.data_ptr()),
         ctypes.c_void_p(state.peer_flags.data_ptr()),
         rank, ranks, state.epoch, stream), 'wait done')
 
+    _phase('wait')
     if tokens:
         _check(lib, lib.hcu_combine_owners(
             ctypes.c_void_p(state.contrib.data_ptr()),
@@ -522,6 +559,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             'combine')
     if stats is not None:
         stats.add_(counts.to(dtype=stats.dtype))
+    _phase('combine')
+    _phase_dump(tokens)
     if os.environ.get('GC_MOE_HCU_IPC_DEBUG') == '1':
         torch.cuda.synchronize()
         print(f'[ipc rank {rank}] counts={counts.tolist()} '
