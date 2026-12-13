@@ -36,6 +36,10 @@ def main(*, routed_precision, shared=False):
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--iters', type=int, default=20)
     parser.add_argument('--clamp', type=float, default=10.0)
+    parser.add_argument('--routing', choices=('local', 'global'),
+                        default='local',
+                        help='local keeps every route on this rank (reference '
+                             'exact); global spreads them like production EP')
     parser.add_argument('--routed-fp8-group', type=int, default=None,
                         help='requantize routed experts to FP8 with this K group '
                              '(native backend only)')
@@ -53,7 +57,8 @@ def main(*, routed_precision, shared=False):
         raise ValueError('experts must be divisible by the EP size')
     geometry = (hidden, intermediate, num_experts, topk)
     x, ids, weights, routed, shared_weights, shared_x = workload(
-        rank, ranks, args.capacity, geometry, shared=shared)
+        rank, ranks, args.capacity, geometry, shared=shared,
+        routing=args.routing)
     grouped = args.routed_fp8_group
     if grouped:
         if grouped != 128:

@@ -88,15 +88,24 @@ def init_dist():
     return dist.group.WORLD
 
 
-def workload(rank, ranks, capacity, geometry, *, shared):
+def workload(rank, ranks, capacity, geometry, *, shared, routing='local'):
     torch.manual_seed(20261208 + rank)
     hidden, intermediate, num_experts, topk = geometry
     local_experts = num_experts // ranks
     x = (torch.randn(capacity, hidden, device='cuda') * .1).bfloat16()
     generator = torch.Generator().manual_seed(777 + 131 * rank)
-    # Local routing keeps the reference exact without a second all-to-all.
-    ids = (rank * local_experts + torch.randint(
-        0, local_experts, (capacity, topk), generator=generator)).cuda()
+    if routing == 'local':
+        # Local routing keeps the reference exact without a second all-to-all.
+        ids = (rank * local_experts + torch.randint(
+            0, local_experts, (capacity, topk), generator=generator)).cuda()
+    elif routing == 'global':
+        # Production EP: this rank only owns the routes that land on it, i.e.
+        # tokens*topk/ranks rows.  Timing use only - the reference would need
+        # the full all-to-all.
+        ids = (torch.randint(0, num_experts, (capacity, topk),
+                             generator=generator)).cuda()
+    else:
+        raise ValueError(f"routing must be 'local' or 'global', got {routing!r}")
     weights = torch.rand(capacity, topk, generator=generator).cuda()
     weights /= weights.sum(-1, keepdim=True)
 
