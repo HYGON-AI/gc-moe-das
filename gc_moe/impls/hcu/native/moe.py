@@ -9,6 +9,7 @@ is unavailable.
 
 import ctypes
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,24 @@ def _check(lib, status, name):
 
 def _stream(device):
     return ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+
+
+_PTR_CACHE = {}
+
+
+def _pt(tensor):
+    """c_void_p for a tensor's data pointer, memoised on the address.
+
+    The decode builds ~60 of these per step (nine launches); constructing them
+    costs about a microsecond each, which is most of the step's host time at
+    low token counts.  Addresses are stable while a tensor lives and a reused
+    address still denotes the same pointer value, so the cache is safe.
+    """
+    addr = tensor.data_ptr()
+    cached = _PTR_CACHE.get(addr)
+    if cached is None:
+        cached = _PTR_CACHE[addr] = ctypes.c_void_p(addr)
+    return cached
 
 
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
@@ -161,44 +180,44 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             l2_gemm = getattr(lib, 'hcu_gemm_l2_n64' + sfx)
 
     def _wt(weights):
-        return tuple(ctypes.c_void_p(t.data_ptr()) for t in weights)
+        return tuple(_pt(t) for t in weights)
 
     offsets_device = offsets if offsets.device.type == 'cuda' else offsets.to(device)
     gate_up = sym_buffer._native_gate_up
     if fused_l1:
         _check(lib, l1_gemm(
-            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+            _pt(sym_buffer._native_x),
+            _pt(sym_buffer._native_x_scale),
             *_wt(l1_weights),
-            ctypes.c_void_p(offsets_device.data_ptr()),
-            ctypes.c_void_p(gate_up.data_ptr()),
+            _pt(offsets_device),
+            _pt(gate_up),
             local_experts, hidden, 2 * intermediate,
             float(activation_clamp), stream), 'l1 fused gemm')
     else:
         _check(lib, plain_gemm(
-            ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+            _pt(sym_buffer._native_x),
+            _pt(sym_buffer._native_x_scale),
             ctypes.c_void_p(l1_weights[0].data_ptr()),
             ctypes.c_void_p(l1_weights[1].data_ptr()),
-            ctypes.c_void_p(offsets_device.data_ptr()),
-            ctypes.c_void_p(gate_up.data_ptr()),
+            _pt(offsets_device),
+            _pt(gate_up),
             local_experts, hidden, 2 * intermediate, stream), 'l1 gemm')
 
     act_q = sym_buffer._native_act_q
     act_scale = sym_buffer._native_act_scale
     if fused_l1:
         _check(lib, lib.hcu_quantize_routes_fp8(
-            ctypes.c_void_p(gate_up.data_ptr()),
-            ctypes.c_void_p(act_q.data_ptr()),
-            ctypes.c_void_p(act_scale.data_ptr()),
-            ctypes.c_void_p(offsets_device.data_ptr()),
+            _pt(gate_up),
+            _pt(act_q),
+            _pt(act_scale),
+            _pt(offsets_device),
             local_experts, max_routes, intermediate, stream), 'quantize mid')
     else:
         _check(lib, lib.hcu_swiglu_fp8(
-            ctypes.c_void_p(gate_up.data_ptr()),
-            ctypes.c_void_p(act_q.data_ptr()),
-            ctypes.c_void_p(act_scale.data_ptr()),
-            ctypes.c_void_p(offsets_device.data_ptr()),
+            _pt(gate_up),
+            _pt(act_q),
+            _pt(act_scale),
+            _pt(offsets_device),
             local_experts, max_routes, intermediate, float(activation_clamp),
             stream), 'swiglu')
 
@@ -227,11 +246,11 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             if fused_scatter:
                 l2_gemm = lib.hcu_gemm_l2_n64_scatter
     _check(lib, l2_gemm(
-        ctypes.c_void_p(act_q.data_ptr()),
-        ctypes.c_void_p(act_scale.data_ptr()),
+        _pt(act_q),
+        _pt(act_scale),
         *_wt(l2_weights),
-        ctypes.c_void_p(offsets_device.data_ptr()),
-        ctypes.c_void_p(down.data_ptr()),
+        _pt(offsets_device),
+        _pt(down),
         local_experts, intermediate, hidden, stream,
         *(scatter if fused_scatter else ())), 'l2 gemm')
     return None if fused_scatter else down
@@ -244,9 +263,9 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     _check(lib, lib.hcu_quantize_rows_fp8(
-        ctypes.c_void_p(x_grouped.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
+        _pt(x_grouped),
+        _pt(sym_buffer._native_x),
+        _pt(sym_buffer._native_x_scale),
         rows_total, sym_buffer.hidden, stream), 'quantize x')
     rows_per_expert = rows_total // max(sym_buffer.layout.local_experts, 1)
     return _run_experts_from_fp8(
@@ -334,8 +353,8 @@ def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, st
     if tokens:
         _check(lib, lib.hcu_combine(
             ctypes.c_void_p(contrib[sym_buffer.rank_idx, :tokens].data_ptr()),
-            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
-            ctypes.c_void_p(y.data_ptr()),
+            _pt(sym_buffer.topk_weights),
+            _pt(y),
             tokens, topk, hidden, stream), 'combine')
 
     if stats is not None:
@@ -410,9 +429,9 @@ def _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, s
         local = sym_buffer._native_local_contrib[:tokens]
         local.copy_(contrib[sym_buffer.rank_idx, :tokens])
         _check(lib, lib.hcu_combine(
-            ctypes.c_void_p(local.data_ptr()),
-            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
-            ctypes.c_void_p(y.data_ptr()),
+            _pt(local),
+            _pt(sym_buffer.topk_weights),
+            _pt(y),
             tokens, topk, hidden, stream), 'combine')
 
     if stats is not None:
@@ -425,20 +444,21 @@ _PHASE_STEPS = []
 
 
 def _phase(name):
-    """Record a CUDA event for the stage that just finished (debug only)."""
+    """Stamp the stage boundary with a CUDA event and a host timestamp."""
     if not _PHASE_ENABLED:
         return
     ev = torch.cuda.Event(enable_timing=True)
     ev.record()
-    _PHASE_STAMPS.append((name, ev))
+    _PHASE_STAMPS.append((name, ev, time.perf_counter()))
 
 
 def _phase_dump(tokens):
-    """Accumulate one step's events; print the mean per stage every 20 steps.
+    """Mean GPU and host time per stage, printed once per token count.
 
-    Nothing is synchronised inside the step, so what the events measure is the
-    GPU timeline - including any device-side wait for a peer, and including the
-    idle gaps when the host cannot feed the stream fast enough.
+    GPU is the event-to-event delta (device timeline, so it includes device
+    waits for a peer and any idle gap when the host cannot feed the stream);
+    host is the wall time between the same two stamps, i.e. the Python + ctypes
+    cost of building and issuing that stage's launch.
     """
     if not _PHASE_ENABLED or len(_PHASE_STAMPS) < 2:
         return
@@ -447,14 +467,18 @@ def _phase_dump(tokens):
     if len(_PHASE_STEPS) < 20:
         return
     torch.cuda.synchronize()
-    acc = {}
+    gpu = {}
+    host = {}
     for stamps in _PHASE_STEPS:
-        prev = stamps[0][1]
-        for name, ev in stamps[1:]:
-            acc.setdefault(name, []).append(prev.elapsed_time(ev) * 1000)
-            prev = ev
-    parts = ' '.join(f'{n}={sum(v) / len(v):.1f}' for n, v in acc.items())
-    print(f'  [phase t={tokens}] {parts}', flush=True)
+        prev_ev, prev_ts = stamps[0][1], stamps[0][2]
+        for name, ev, ts in stamps[1:]:
+            gpu.setdefault(name, []).append(prev_ev.elapsed_time(ev) * 1000)
+            host.setdefault(name, []).append((ts - prev_ts) * 1e6)
+            prev_ev, prev_ts = ev, ts
+    parts = ' '.join(
+        f'{n}={sum(gpu[n]) / len(gpu[n]):.0f}us/{sum(host.get(n, [0])) / max(len(host.get(n, [1])), 1):.0f}'
+        for n in gpu)
+    print(f'  [phase t={tokens} gpu/host] {parts}', flush=True)
     _PHASE_STEPS.clear()
 
 
@@ -481,18 +505,18 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     _phase('start')
     if tokens:
         _check(lib, lib.hcu_quantize_rows_fp8_ids(
-            ctypes.c_void_p(sym_buffer.x.data_ptr()),
-            ctypes.c_void_p(state.x_all.data_ptr()),
-            ctypes.c_void_p(state.xs_all.data_ptr()),
+            _pt(sym_buffer.x),
+            _pt(state.x_all),
+            _pt(state.xs_all),
             tokens, hidden,
-            ctypes.c_void_p(sym_buffer.topk_idx.data_ptr()),
-            ctypes.c_void_p(state.ids_all.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-            ctypes.c_void_p(state.flags.data_ptr()),
+            _pt(sym_buffer.topk_idx),
+            _pt(state.ids_all),
+            _pt(sym_buffer._native_ids_g),
+            _pt(state.flags),
             rank, tokens, topk, state.epoch, stream), 'quantize x + publish ids')
     else:
         _check(lib, lib.hcu_publish_ids_empty(
-            ctypes.c_void_p(state.flags.data_ptr()), state.epoch, stream),
+            _pt(state.flags), state.epoch, stream),
             'publish empty ids')
 
     _phase('quant_ids')
@@ -500,29 +524,29 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     offsets = sym_buffer._native_route_offsets
     _phase('route')
     _check(lib, lib.hcu_route_build(
-        ctypes.c_void_p(sym_buffer._native_ids_g.data_ptr()),
-        ctypes.c_void_p(state.flags.data_ptr()),
-        ctypes.c_void_p(counts.data_ptr()),
-        ctypes.c_void_p(offsets.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+        _pt(sym_buffer._native_ids_g),
+        _pt(state.flags),
+        _pt(counts),
+        _pt(offsets),
+        _pt(sym_buffer._native_route_src),
+        _pt(sym_buffer._native_route_token),
+        _pt(sym_buffer._native_route_slot),
         rank, local_experts, ranks, tokens, topk,
-        ctypes.c_void_p(state.peer_ids.data_ptr()),
-        ctypes.c_void_p(state.peer_flags.data_ptr()),
+        _pt(state.peer_ids),
+        _pt(state.peer_flags),
         tokens * topk, state.epoch, stream), 'route build')
 
     _phase('dispatch')
     _check(lib, lib.hcu_dispatch_rows_fp8(
-        ctypes.c_void_p(state.peer_x.data_ptr()),
-        ctypes.c_void_p(state.peer_xs.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
-        ctypes.c_void_p(offsets.data_ptr()),
+        _pt(state.peer_x),
+        _pt(state.peer_xs),
+        _pt(sym_buffer._native_route_src),
+        _pt(sym_buffer._native_route_token),
+        _pt(offsets),
         local_experts,
-        ctypes.c_void_p(sym_buffer._native_x.data_ptr()),
-        ctypes.c_void_p(sym_buffer._native_x_scale.data_ptr()),
-        max_routes, hidden, ctypes.c_void_p(state.peer_flags.data_ptr()),
+        _pt(sym_buffer._native_x),
+        _pt(sym_buffer._native_x_scale),
+        max_routes, hidden, _pt(state.peer_flags),
         state.epoch, stream), 'gather rows')
 
     _phase('l1')
@@ -535,36 +559,36 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         hot_rows=(routes >= local_experts * 12),
         dense_rows=(routes >= local_experts * 20),
         scatter=(
-            ctypes.c_void_p(state.peer_contrib.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
+            _pt(state.peer_contrib),
+            _pt(sym_buffer._native_route_src),
+            _pt(sym_buffer._native_route_token),
+            _pt(sym_buffer._native_route_slot),
             rank, capacity, topk))
 
     _phase('quant_mid_l2')
     if down is not None:
         _check(lib, lib.hcu_scatter_contrib(
-            ctypes.c_void_p(state.peer_contrib.data_ptr()),
-            ctypes.c_void_p(down.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_src.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_token.data_ptr()),
-            ctypes.c_void_p(sym_buffer._native_route_slot.data_ptr()),
-            ctypes.c_void_p(offsets.data_ptr()),
+            _pt(state.peer_contrib),
+            _pt(down),
+            _pt(sym_buffer._native_route_src),
+            _pt(sym_buffer._native_route_token),
+            _pt(sym_buffer._native_route_slot),
+            _pt(offsets),
             local_experts, rank, capacity, topk, hidden, max_routes, stream),
             'scatter')
     _phase('scatter')
     _check(lib, lib.hcu_wait_done(
-        ctypes.c_void_p(state.flags.data_ptr()),
-        ctypes.c_void_p(state.peer_flags.data_ptr()),
+        _pt(state.flags),
+        _pt(state.peer_flags),
         rank, ranks, state.epoch, stream), 'wait done')
 
     _phase('wait')
     if tokens:
         _check(lib, lib.hcu_combine_owners(
-            ctypes.c_void_p(state.contrib.data_ptr()),
-            ctypes.c_void_p(state.ids_all.data_ptr()),
-            ctypes.c_void_p(sym_buffer.topk_weights.data_ptr()),
-            ctypes.c_void_p(y.data_ptr()),
+            _pt(state.contrib),
+            _pt(state.ids_all),
+            _pt(sym_buffer.topk_weights),
+            _pt(y),
             tokens, topk, hidden, ranks, local_experts, capacity, stream),
             'combine')
     if stats is not None:
