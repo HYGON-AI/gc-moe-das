@@ -182,6 +182,35 @@ grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
 every 128-element K boundary, then applies the per-token activation scale in
 the epilogue.
 
+### Why the latency is flat between eight and thirty-two tokens
+
+A decode step's per-rank route count is `tokens * topk` (each rank owns all of
+its own tokens' routes), so at 8 tokens with topk 6 that is 48 routes spread over
+the rank's 24 experts: 22 of the 24 already carry a route, i.e. 92% of the
+routed weight stream is read.  Rows per expert only grow from 2 to 8 over that
+range, which stays inside one 16-row M tile, so the GEMM reads the same bytes and
+issues the same MMA count.  What is left is the side work that does scale
+(quantize, dispatch, scatter, combine), a few microseconds.  Scaling therefore
+only appears below ~8 tokens, where fewer experts are touched at all:
+
+| tokens/rank | 1 | 2 | 4 | 8 | 16 | 32 |
+| --- | --- | --- | --- | --- | --- | --- |
+| step (us) | 195.6 | 265.1 | 334.5 | 449.4 | 456.7 | 493.2 |
+| experts touched | ~5 | ~10 | ~15 | 22 | 23.6 | 24 |
+| host share | 61% | 49% | 39% | 29% | 29% | 26% |
+
+Below ~4 tokens the step turns launch-bound rather than weight-bound: nine
+launches cost ~130 us of Python and ctypes, measured as 3.5 us per launch,
+0.21 us per `c_void_p`, and 5.3 us for `torch.cuda.current_stream(dev)` against
+0.28 us for `torch._C._cuda_getCurrentRawStream`.  The raw accessor and a
+pointer cache cut that from ~150 to ~130 us; the rest only disappears under CUDA
+graph capture, which is what the serving path does (`--cuda-graph-max-bs-decode`),
+so the bench numbers for one to four tokens are pessimistic by construction.
+There is no kernel-side fix for the 8..32 plateau: the bytes and the tile count
+are already minimal.  The lever there is the format - code4's constant lookup
+table is 4..14% faster at the same token counts, and its bytes are 5.7% smaller.
+
+
 ### K32 block scale: how the dequantisation can be done
 
 The MXFP4 path above is the K32-granularity option: one scale per 32 K elements
