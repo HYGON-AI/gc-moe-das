@@ -30,6 +30,29 @@ __device__ __forceinline__ void hcu_n128_group(
 #endif
     const int row00 = start + (m0 << 4);
     DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][MTMAX][8]{};
+    // K64-pair bases and their per-iteration deltas.  The loop advances the
+    // pair index by one, so neither weight nor exponent address needs a
+    // multiply inside it.
+    const unsigned char* wp0 = nullptr;
+    const unsigned char* xp0 = nullptr;
+    int64_t wstep = 0;
+    int64_t xstep = 0;
+    if constexpr (MXFP4 || CODE4) {
+        wp0 = wlane + (int64_t)(k0 >> 1) * 1024;
+        wstep = (int64_t)(ktiles >> 1) * 1024;
+        if constexpr (MXFP4) {
+            xp0 = xlane + (int64_t)(k0 >> 1) * (int64_t)(N >> 6) * 128;
+            xstep = (int64_t)(N >> 6) * 128;
+        }
+    }
+    // Activation bases: row * K changes per M tile, not per K step.
+    const __hip_fp8_e4m3* apm[MTMAX];
+#pragma unroll
+    for (int m = 0; m < MTMAX; ++m) {
+        int row = row00 + m * 16 + frag_row;
+        if (row >= end) row = end - 1;
+        apm[m] = x + (int64_t)row * K + frag_col + (int64_t)k0 * 32;
+    }
 
     for (int i = 0; i < k_per; i += KPAR) {
         uint4 b[KPAR][4];
@@ -63,16 +86,14 @@ __device__ __forceinline__ void hcu_n128_group(
             // KPAR is 2, so one 16-byte lane load per N32 block covers both K32
             // blocks of the iteration: four requests instead of eight.
             static_assert(KPAR == 2, "4-bit weights need KPAR == 2");
-            const int ktp = (k0 + i) >> 1;
-            const unsigned char* wp = wlane + (int64_t)ktp * 1024;
-            const unsigned char* xp = xlane + (int64_t)ktp * (int64_t)(N >> 6) * 128;
-            const int ktpairs = ktiles >> 1;
+            const unsigned char* wp = wp0;
+            const unsigned char* xp = xp0;
             uint4 wv[4];
             uint2 ex[2];
 #pragma unroll
             for (int s = 0; s < 4; ++s)
                 wv[s] = *reinterpret_cast<const uint4*>(
-                    wp + (int64_t)s * ktpairs * 1024);
+                    wp + (int64_t)s * wstep);
             if constexpr (MXFP4) {
 #pragma unroll
                 for (int u = 0; u < 2; ++u)
@@ -80,7 +101,6 @@ __device__ __forceinline__ void hcu_n128_group(
             }
 #pragma unroll
             for (int j = 0; j < KPAR; ++j) {
-                const int kt = k0 + i + j;
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     const uint4 w4 = wv[s];
@@ -97,12 +117,9 @@ __device__ __forceinline__ void hcu_n128_group(
                 }
 #pragma unroll
                 for (int m = 0; m < MTMAX; ++m) {
-                    if (m < nm) {
-                        int row = row00 + m * 16 + frag_row;
-                        if (row >= end) row = end - 1;
+                    if (m < nm)
                         a[j][m] = *reinterpret_cast<const uint2*>(
-                            x + (int64_t)row * K + kt * 32 + frag_col);
-                    }
+                            apm[m] + j * 32);
                 }
             }
         } else {
@@ -157,6 +174,12 @@ __device__ __forceinline__ void hcu_n128_group(
                 }
             }
         }
+        if constexpr (MXFP4 || CODE4) {
+            wp0 += 1024;
+            if constexpr (MXFP4) xp0 += xstep;
+        }
+#pragma unroll
+        for (int m = 0; m < MTMAX; ++m) apm[m] += KPAR * 32;
     }
 
 #pragma unroll
