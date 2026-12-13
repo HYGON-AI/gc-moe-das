@@ -32,7 +32,9 @@ def _arch() -> str:
 
 def _build(cache_dir: Path, source: Path) -> ctypes.CDLL:
     compiler = _compiler()
-    buf_load = '1' if os.environ.get('GC_MOE_HCU_BUF_LOAD') == '1' else '0'
+    # MUBUF buffer_load is the default: it wins 4-7% on the per-channel
+    # 4-bit path and is neutral on MXFP4 (see docs/hcu).
+    buf_load = '0' if os.environ.get('GC_MOE_HCU_BUF_LOAD') == '0' else '1'
     flags = ('-std=c++17', '-O3', f'--offload-arch={_arch()}', '-shared', '-fPIC',
              '-fno-fast-math', '-ffp-contract=off',
              f'-DHCU_BUF_LOAD={buf_load}')

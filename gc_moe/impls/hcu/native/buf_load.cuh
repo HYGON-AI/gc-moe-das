@@ -1,9 +1,9 @@
 #pragma once
 
 // Compile-time switch for the MUBUF buffer_load path in the native
-// per-channel GEMM kernels.  The loader passes -DHCU_BUF_LOAD=1 when
-// GC_MOE_HCU_BUF_LOAD=1; the default 0 keeps compiler-generated
-// global_load_dwordx4 addressing.
+// per-channel GEMM kernels.  The loader passes -DHCU_BUF_LOAD=1 unless
+// GC_MOE_HCU_BUF_LOAD=0; it is the default because the 4-bit stream gains
+// 4..7% from the 32-bit `offen` addressing (see docs/hcu).
 #ifndef HCU_BUF_LOAD
 #define HCU_BUF_LOAD 0
 #endif
