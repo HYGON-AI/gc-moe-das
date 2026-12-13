@@ -25,7 +25,7 @@ __device__ __forceinline__ void hcu_n128_group(
         int e, int g, int warp, int lane, int start, int end,
         int ktiles, int k_per, int k0, int64_t block_stride,
         int m0, int nm, float (*partial)[16 * 64],
-        hcu_i32x4 res_a, hcu_i32x4 res_b,
+        hcu_i32x4 res_a, hcu_i32x4 res_b, hcu_i32x4 res_c,
         const unsigned char* wlane = nullptr,
         const unsigned char* xlane = nullptr,
         const unsigned char* w_chan = nullptr) {
@@ -73,17 +73,9 @@ __device__ __forceinline__ void hcu_n128_group(
         uint4 b[KPAR][4];
         uint2 a[KPAR][MTMAX];
 #if HCU_BUF_LOAD
-        const uint32_t blk =
-            (uint32_t)(g * 4 * ktiles * 1024) + (uint32_t)lane * 16;
-        const uint32_t bstride = (uint32_t)block_stride;
 #pragma unroll
         for (int j = 0; j < KPAR; ++j) {
             const int kt = k0 + i + j;
-            const uint32_t boff = blk + (uint32_t)(kt * 1024);
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                hcu_buf_load16(b[j][s], res_b, boff + s * bstride);
-            }
 #pragma unroll
             for (int m = 0; m < MTMAX; ++m) {
                 if (m < nm) {
@@ -95,7 +87,59 @@ __device__ __forceinline__ void hcu_n128_group(
                 }
             }
         }
-        hcu_buf_wait0(b[0][0].x);
+        if constexpr (MXFP4 || CODE4) {
+            // One 16-byte load per (N32 block, K64 pair) plus the pair's 8-byte
+            // exponent word from its own resource.
+            const uint32_t ktp = (uint32_t)((k0 + i) >> 1);
+            const int64_t ktpairs = ktiles >> 1;
+            const uint32_t boff = (uint32_t)(g * 4 * ktpairs * 1024) +
+                                  ktp * 1024 + (uint32_t)lane * 16;
+            const uint32_t bstride = (uint32_t)(ktpairs * 1024);
+            uint4 raw[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                hcu_buf_load16(raw[s], res_b, boff + s * bstride);
+            uint2 ex[2];
+            if constexpr (MXFP4) {
+                const uint32_t xoff =
+                    (uint32_t)(g * 2 * 128) + (uint32_t)(lane & 15) * 8 +
+                    ktp * (uint32_t)((N >> 6) * 128);
+                hcu_buf_load8(ex[0], res_c, xoff);
+                hcu_buf_load8(ex[1], res_c, xoff + 128);
+            }
+            hcu_buf_wait0(raw[0].x);
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const uint4 w4 = raw[s];
+                    const uint2 w2 = (j == 0) ? make_uint2(w4.x, w4.y)
+                                              : make_uint2(w4.z, w4.w);
+                    if constexpr (CODE4) {
+                        b[j][s] = hcu_code4x16_to_fp8x16(w2);
+                    } else {
+                        const unsigned word =
+                            (j == 0) ? ex[s >> 1].x : ex[s >> 1].y;
+                        b[j][s] = hcu_fp4x16_to_fp8x16(
+                            w2, word >> (16 * (s & 1)));
+                    }
+                }
+            }
+        } else {
+            const uint32_t blk =
+                (uint32_t)(g * 4 * ktiles * 1024) + (uint32_t)lane * 16;
+            const uint32_t bstride = (uint32_t)block_stride;
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                const int kt = k0 + i + j;
+                const uint32_t boff = blk + (uint32_t)(kt * 1024);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    hcu_buf_load16(b[j][s], res_b, boff + s * bstride);
+                }
+            }
+            hcu_buf_wait0(b[0][0].x);
+        }
 #else
         if constexpr (MXFP4 || CODE4) {
             // KPAR is 2, so one 16-byte lane load per N32 block covers both K32
@@ -352,8 +396,16 @@ void hcu_fp8_gemm_n128_kernel(
                 (int64_t)(lane & 15) * 8;
     }
     const hcu_i32x4 res_a = hcu_make_buffer(x);
-    const hcu_i32x4 res_b =
-        hcu_make_buffer(w + (int64_t)e * ((int64_t)N * K));
+    // 4-bit experts store N*K/2 bytes, one byte per weight otherwise.
+    const hcu_i32x4 res_b = hcu_make_buffer(
+        w + (int64_t)e * ((MXFP4 || CODE4) ? (int64_t)N * K / 2
+                                           : (int64_t)N * K));
+    // The 4-bit shifts come from a second tensor; give them their own resource
+    // so both streams use MUBUF offsets.
+    const hcu_i32x4 res_c =
+        hcu_make_buffer(MXFP4 ? (const void*)(w_expo +
+            (int64_t)e * (ktiles >> 1) * (N >> 6) * 128)
+                              : nullptr);
     __shared__ float partial[WARPS][16 * 64];
 
     for (int m0 = 0; m0 < mtiles; ) {
@@ -363,13 +415,13 @@ void hcu_fp8_gemm_n128_kernel(
                 hcu_n128_group<FUSE_L1, WARPS, 1, 3, MXFP4, CODE4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0, 3,
-                    partial, res_a, res_b, wlane, xlane, w_chan);
+                    partial, res_a, res_b, res_c, wlane, xlane, w_chan);
                 m0 += 3;
             } else {
                 hcu_n128_group<FUSE_L1, WARPS, 2, 2, MXFP4, CODE4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0,
-                    remaining, partial, res_a, res_b, wlane, xlane,
+                    remaining, partial, res_a, res_b, res_c, wlane, xlane,
                     w_chan);
                 m0 += remaining;
             }
@@ -378,7 +430,7 @@ void hcu_fp8_gemm_n128_kernel(
             hcu_n128_group<FUSE_L1, WARPS, KPAR, MTMAX, MXFP4, CODE4>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
                 start, end, ktiles, k_per, k0, block_stride, m0, nm,
-                partial, res_a, res_b, wlane, xlane, w_chan);
+                partial, res_a, res_b, res_c, wlane, xlane, w_chan);
             m0 += nm;
         }
     }
@@ -397,6 +449,12 @@ static int hcu_fp8_gemm_n128_launch(
         // The paired K32 packing needs an even number of blocks per expert.
         if ((k & 63) || (k >> 5) < WARPS * KPAR) return 2;
     }
+#if HCU_BUF_LOAD
+    if constexpr (MXFP4 || CODE4) {
+        // 32-bit offen offsets: one expert's stream must fit 4 GiB.
+        if ((int64_t)k * n / 2 >= (int64_t)1 << 32) return 2;
+    }
+#endif
     // MXFP4 ships the per-channel scale as E8M0 bytes behind the same pointer.
     const unsigned char* w_chan = nullptr;
     if constexpr (MXFP4) w_chan = (const unsigned char*)w_scale;
