@@ -21,7 +21,13 @@ def _check(lib, status, name):
 
 
 def _stream(device):
-    return ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+    # torch.cuda.current_stream() builds a Stream object (5.3 us); the raw
+    # accessor is 0.28 us and this runs twice per decode step.
+    try:
+        raw = torch._C._cuda_getCurrentRawStream(device.index)
+    except AttributeError:                       # older torch
+        raw = torch.cuda.current_stream(device).cuda_stream
+    return ctypes.c_void_p(raw)
 
 
 _PTR_CACHE = {}
@@ -30,10 +36,10 @@ _PTR_CACHE = {}
 def _pt(tensor):
     """c_void_p for a tensor's data pointer, memoised on the address.
 
-    The decode builds ~60 of these per step (nine launches); constructing them
-    costs about a microsecond each, which is most of the step's host time at
-    low token counts.  Addresses are stable while a tensor lives and a reused
-    address still denotes the same pointer value, so the cache is safe.
+    A decode step builds about sixty of these across its nine launches and each
+    costs ~0.2 us, which is a tenth of the step's host time at low token counts.
+    Addresses are stable while a tensor lives, and a reused address still denotes
+    the same pointer value.
     """
     addr = tensor.data_ptr()
     cached = _PTR_CACHE.get(addr)
@@ -197,8 +203,8 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         _check(lib, plain_gemm(
             _pt(sym_buffer._native_x),
             _pt(sym_buffer._native_x_scale),
-            ctypes.c_void_p(l1_weights[0].data_ptr()),
-            ctypes.c_void_p(l1_weights[1].data_ptr()),
+            _pt(l1_weights[0]),
+            _pt(l1_weights[1]),
             _pt(offsets_device),
             _pt(gate_up),
             local_experts, hidden, 2 * intermediate, stream), 'l1 gemm')
@@ -352,7 +358,7 @@ def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, st
     dist.all_reduce(contrib, group=comm)
     if tokens:
         _check(lib, lib.hcu_combine(
-            ctypes.c_void_p(contrib[sym_buffer.rank_idx, :tokens].data_ptr()),
+            _pt(contrib[sym_buffer.rank_idx, :tokens]),
             _pt(sym_buffer.topk_weights),
             _pt(y),
             tokens, topk, hidden, stream), 'combine')
