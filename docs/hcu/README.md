@@ -139,6 +139,25 @@ Mirrors the PPU structure with our own kernels:
   host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
   RCCL metadata exchange.
 
+  A persistent version of the same pipeline (one launch, whole-grid phase
+  barriers, the structure of DeepGEMM's `decode_phased`) was implemented and
+  measured, and is not kept: 887 us against 446 us for the staged chain at 8
+  tokens per rank.  Phase stamps from block 0 (1.9 GHz, best iteration) show
+  where the time goes: quantize 15 us, route build 8 us, dispatch 4 us, L1
+  264 us, quantize mid 6 us, L2 137 us, scatter 3 us, completion 16 us, combine
+  5 us.  So the launches cost almost nothing - the ~60 us between the staged
+  chain and the sum of its two GEMMs is real work plus the cross-rank
+  handshakes, and those are already per-source in the staged path.  What
+  `decode_phased` buys beyond fusion is algorithmic: relaxed ordinals with an
+  in-register expert prefix scan (no offsets array and no route-build block),
+  the scatter fused into the G2 epilogue with per-row source metadata, and
+  packed 16-byte combine rows.  The first two only pay if the route build or the
+  scatter are on the critical path, which here they are not (8 us and 3 us), and
+  the epilogue scatter measured neutral-to-worse.  The persistent grid also
+  idles the whole machine at each barrier while the slowest rank catches up,
+  which is what the run-to-run spread (L1 254..428 us for the same step shape)
+  comes from.
+
   Only the N64 L2 schedules carry a scatter epilogue that writes each down row
   straight into the source rank's contribution buffer.  Every other schedule
   returns the rows and a separate `scatter_contrib` pass moves them, because
