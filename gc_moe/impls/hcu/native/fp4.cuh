@@ -1,17 +1,17 @@
 #pragma once
 
 // MXFP4 (E2M1 codes + one UE8M0 scale per 32 K elements) and per-channel 4-bit
-// codes, both to FP8 E4M3.
+// codes, both to E5M2 bytes for the mixed `fp8_bf8` MMA.
 //
 // E2M1 has a single mantissa bit, so every one of its eight magnitudes is
-// representable in E4M3 without rounding; the byte table is
+// representable in E5M2 without rounding; the byte table is
 //
 //   code  0     1     2     3     4     5     6     7
 //         0.0   0.5   1.0   1.5   2.0   3.0   4.0   6.0
-//   0x00  0x30  0x38  0x3C  0x40  0x44  0x48  0x4C
+//   0x00  0x38  0x3C  0x3E  0x40  0x42  0x44  0x46
 //
 // and the sign is bit 3 of the code, so negative codes use the same eight
-// magnitudes plus 0x80 (code 8 -> 0x80 = -0, code 15 -> 0xCC = -6).
+// magnitudes plus 0x80 (code 8 -> 0x80 = -0, code 15 -> 0xC6 = -6).
 //
 // NIBBLE LAYOUT (packer and kernel must agree): per (N32 block, K64 block) a
 // lane owns 16 bytes holding two consecutive K32 blocks,
@@ -69,7 +69,7 @@ __device__ __forceinline__ uint2 hcu_fp4x8_table(unsigned expo) {
 }
 
 // Sixteen nibbles (one uint2 = the two 8-byte B fragments of one K32 half per
-// N32 block) -> one uint4 of E4M3 bytes, block scale folded in.
+// N32 block) -> one uint4 of E5M2 bytes, block scale folded in.
 //
 // v_perm_b32 indexes with the low FOUR bits of each selector byte (8..15 read
 // as zero, above that 0xFF), so the selectors are masked down to the three
@@ -104,7 +104,7 @@ __device__ __forceinline__ uint4 hcu_fp4x16_to_fp8x16(const uint2& packed,
 
 // ---------------------------------------------------------------- per-channel
 // One scale per output channel (applied by the epilogue), so the table is a
-// constant and there is no per-fragment shift: sixteen nibbles -> sixteen E4M3
+// constant and there is no per-fragment shift: sixteen nibbles -> sixteen E5M2
 // bytes with four permutes, six selector ops and the sign insertion.
 __device__ __forceinline__ uint4 hcu_code4x16_to_fp8x16(const uint2& packed) {
     const unsigned x0 = packed.x;

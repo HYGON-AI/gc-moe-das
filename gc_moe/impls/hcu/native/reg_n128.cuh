@@ -4,11 +4,18 @@
 // columns).  KPAR consecutive K32 slices use separate accumulators; the
 // K-split warps publish four tiles per LDS phase and reduce once.
 //
-// The same group body instantiates five schedules:
+// The same group body instantiates four schedules:
 //   single-M  (MTMAX=1, KPAR2)  L1 + L2
 //   MT2       (MTMAX=2, KPAR2)  L1 + L2
 //   MT3       (MTMAX=3, KPAR1)  L2
 //   hybrid    (3-tile MT3 groups + trailing MT2 groups)  L1
+
+// Bit pattern of a bf16, so two results can share one 32-bit store.
+__device__ __forceinline__ unsigned hcu_bf16_bits(float v) {
+    const __hip_bfloat16 bf = __float2bfloat16(v);
+    return reinterpret_cast<const unsigned short&>(bf);
+}
+
 template <bool FUSE_L1, int WARPS, int KPAR, int MTMAX,
           bool MXFP4 = false, bool CODE4 = false>
 __device__ __forceinline__ void hcu_n128_group(
@@ -45,13 +52,15 @@ __device__ __forceinline__ void hcu_n128_group(
             xstep = (int64_t)(N >> 6) * 128;
         }
     }
-    // Activation bases: row * K changes per M tile, not per K step.
+    // 4-bit paths only: row * K changes per M tile, not per K step.
     const __hip_fp8_e4m3* apm[MTMAX];
+    if constexpr (MXFP4 || CODE4) {
 #pragma unroll
-    for (int m = 0; m < MTMAX; ++m) {
-        int row = row00 + m * 16 + frag_row;
-        if (row >= end) row = end - 1;
-        apm[m] = x + (int64_t)row * K + frag_col + (int64_t)k0 * 32;
+        for (int m = 0; m < MTMAX; ++m) {
+            int row = row00 + m * 16 + frag_row;
+            if (row >= end) row = end - 1;
+            apm[m] = x + (int64_t)row * K + frag_col + (int64_t)k0 * 32;
+        }
     }
 
     for (int i = 0; i < k_per; i += KPAR) {
@@ -87,7 +96,7 @@ __device__ __forceinline__ void hcu_n128_group(
             // blocks of the iteration: four requests instead of eight.
             static_assert(KPAR == 2, "4-bit weights need KPAR == 2");
             const unsigned char* wp = wp0;
-            const unsigned char* xp = xp0;
+            const unsigned char* xp = xp0;   // MXFP4 only, unused otherwise
             uint4 wv[4];
             uint2 ex[2];
 #pragma unroll
@@ -211,58 +220,89 @@ __device__ __forceinline__ void hcu_n128_group(
                 if constexpr (FUSE_L1) {
                     const int mid_cols = N >> 1;
                     constexpr int kCols = TPP * 8;
-                    for (int idx = warp * 64 + lane; idx < 16 * kCols;
+                    // The K32 path folds two adjacent columns into one 32-bit
+                    // store (one address and one store instead of two of
+                    // each); the other formats keep one column per store,
+                    // where the pair's temporaries cost more than it saves.
+                    constexpr int kWidth = MXFP4 ? 2 : 1;
+                    constexpr int kUnits = kCols / kWidth;
+                    for (int idx = warp * 64 + lane; idx < 16 * kUnits;
                          idx += 64 * WARPS) {
-                        const int r = idx / kCols;
-                        const int o = idx - r * kCols;
+                        const int r = idx / kUnits;
+                        const int o = (idx - r * kUnits) * kWidth;
                         const int u = o >> 3;
                         const int cc = o & 7;
                         const int t = ph * TPP + u;
                         const int row = row0 + r;
                         if (row < end) {
-                            float gate = 0.0f;
-                            float up = 0.0f;
-#pragma unroll
-                            for (int w2 = 0; w2 < WARPS; ++w2) {
-                                gate += partial[w2][r * PART_COLS +
-                                                    u * 16 + cc];
-                                up += partial[w2][r * PART_COLS +
-                                                  u * 16 + 8 + cc];
-                            }
                             const float xs = x_scale[row];
                             const int64_t sbase =
                                 (int64_t)e * N + g * 128 + t * 16;
-                            gate *= xs * w_scale[sbase + cc];
-                            up *= xs * w_scale[sbase + 8 + cc];
-                            gate = fminf(gate, clamp);
-                            up = fmaxf(-clamp, fminf(clamp, up));
-                            const float value =
-                                (gate / (1.0f + expf(-gate))) * up;
-                            out[(int64_t)row * mid_cols + g * 64 +
-                                t * 8 + cc] = __float2bfloat16(value);
+                            unsigned packed = 0;
+#pragma unroll
+                            for (int q = 0; q < kWidth; ++q) {
+                                float gate = 0.0f;
+                                float up = 0.0f;
+#pragma unroll
+                                for (int w2 = 0; w2 < WARPS; ++w2) {
+                                    gate += partial[w2][r * PART_COLS +
+                                                        u * 16 + cc + q];
+                                    up += partial[w2][r * PART_COLS +
+                                                      u * 16 + 8 + cc + q];
+                                }
+                                gate *= xs * w_scale[sbase + cc + q];
+                                up *= xs * w_scale[sbase + 8 + cc + q];
+                                gate = fminf(gate, clamp);
+                                up = fmaxf(-clamp, fminf(clamp, up));
+                                packed |= hcu_bf16_bits(
+                                              (gate / (1.0f + expf(-gate))) * up)
+                                          << (16 * q);
+                            }
+                            unsigned char* dst =
+                                reinterpret_cast<unsigned char*>(
+                                    out + (int64_t)row * mid_cols + g * 64 +
+                                    t * 8 + cc);
+                            if constexpr (kWidth == 2)
+                                *reinterpret_cast<unsigned*>(dst) = packed;
+                            else
+                                *reinterpret_cast<unsigned short*>(dst) =
+                                    (unsigned short)packed;
                         }
                     }
                 } else {
                     constexpr int kCols = TPP * 16;
-                    for (int idx = warp * 64 + lane; idx < 16 * kCols;
+                    constexpr int kWidth = MXFP4 ? 2 : 1;
+                    constexpr int kUnits = kCols / kWidth;
+                    for (int idx = warp * 64 + lane; idx < 16 * kUnits;
                          idx += 64 * WARPS) {
-                        const int r = idx / kCols;
-                        const int c = idx - r * kCols;
+                        const int r = idx / kUnits;
+                        const int c = (idx - r * kUnits) * kWidth;
                         const int u = c >> 4;
                         const int cc = c & 15;
                         const int row = row0 + r;
                         if (row < end) {
-                            float value = 0.0f;
-#pragma unroll
-                            for (int w2 = 0; w2 < WARPS; ++w2)
-                                value += partial[w2][r * PART_COLS +
-                                                     u * 16 + cc];
+                            const float xs = x_scale[row];
                             const int col =
                                 g * 128 + (ph * TPP + u) * 16 + cc;
-                            value *= x_scale[row] *
-                                     w_scale[(int64_t)e * N + col];
-                            out[(int64_t)row * N + col] =
-                                __float2bfloat16(value);
+                            unsigned packed = 0;
+#pragma unroll
+                            for (int q = 0; q < kWidth; ++q) {
+                                float value = 0.0f;
+#pragma unroll
+                                for (int w2 = 0; w2 < WARPS; ++w2)
+                                    value += partial[w2][r * PART_COLS +
+                                                         u * 16 + cc + q];
+                                value *= xs *
+                                         w_scale[(int64_t)e * N + col + q];
+                                packed |= hcu_bf16_bits(value) << (16 * q);
+                            }
+                            unsigned char* dst = reinterpret_cast<unsigned char*>(
+                                out + (int64_t)row * N + col);
+                            if constexpr (kWidth == 2)
+                                *reinterpret_cast<unsigned*>(dst) = packed;
+                            else
+                                *reinterpret_cast<unsigned short*>(dst) =
+                                    (unsigned short)packed;
                         }
                     }
                 }
