@@ -319,6 +319,37 @@ take the fused slab for -2%, L1 keeps N32-major for its N64 schedule - but the
 hybrid segfaulted in the accuracy harness and the modelled end-to-end gain is
 around 1%, so it is not carried.
 
+### Staging the K32 shift stream in shared memory: measured three ways, all worse
+
+The shift stream is only 6% of the bytes but it is a dependent load in every K
+step, so staging it once per CTA and reading it from LDS looks like an obvious
+win.  Three implementations were measured against the same tree and weights
+(kernel level, rows/expert 2..16, outputs bit-identical where the arm was
+correct):
+
+| variant | N64 L1 | N128 L1 | N128 L2 |
+| --- | --- | --- | --- |
+| 32 KB static slab | +46% | +121% | +145% |
+| dynamic slab, pointer passed into the group | +48% | +125% | +47% |
+| dynamic slab, `ds_read_b64` + byte offsets + one-step prefetch | +27..36% | +125% | +50% |
+
+The first row is occupancy (the static array cost the N128 L2 kernel its second
+CTA/CU).  The second row was meant to be the pointer/generic-load problem, and
+the third removes that guess entirely by using `ds_read_b64` on a dynamic block
+whose LDS offset is 0, with the two 8-byte words per lane 128 bytes apart (16
+lanes x 2 dwords = all 32 banks, conflict-free) and the next step's word
+prefetched before the MMAs.  It is still 27..125% slower, and the N64 offsets
+did not even reproduce the values.  The end-to-end step goes 589/599/648 us
+against 441/449/488.
+
+So the exponent load is *not* what limits this kernel: with four warps the K loop
+is already issue-bound on the fold, and adding LDS traffic (plus a `lgkmcnt`
+drain per step) to it only adds pressure.  What the measurements point at instead
+is the fold itself, and the way to remove that is a constant table - the
+per-channel 4-bit format, which is 4.3..7.0% faster at kernel level and
+10..12% end to end.
+
+
 Experiments that were tried and rejected, so they are not repeated:
 
 | experiment | result |
