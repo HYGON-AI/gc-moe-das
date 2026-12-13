@@ -350,6 +350,37 @@ per-channel 4-bit format, which is 4.3..7.0% faster at kernel level and
 10..12% end to end.
 
 
+### Two CTAs per CU on the N128 single-M kernels: measured, not kept
+
+Occupancy of the current 4-bit kernels (VGPR from the compiled asm, 256-thread
+CTAs, 65536 registers per CU):
+
+| schedule | VGPR | CTAs/CU |
+| --- | --- | --- |
+| N128 single-M L1 (MXFP4) | 130 | 1 |
+| N128 single-M L2 (MXFP4) | 122 | **2** |
+| N128 MT2 L1/L2 (MXFP4) | 193 / 188 | 1 |
+| N64 L1/L2 (MXFP4) | 81 / 80 | **3** |
+| N128 single-M L1/L2 (code4) | 146 / 143 | 1 |
+
+The L1 single-M kernel is two registers above the two-CTA limit, so the occupancy
+target was made a template parameter and set to two for the single-M
+instantiations.  The compiler honours it by spilling 8 bytes (MXFP4), 20 (FP8) and
+68-72 (code4) per thread, and the kernel A/B says:
+
+| rows/exp | MXFP4 L1 (128 VGPR, 8 B spill) | code4 L1 (128 VGPR, 68 B spill) | code4 L2 (128 VGPR, 72 B spill) |
+| --- | --- | --- | --- |
+| 2 | +0.3% | **+21.5%** | **+29.2%** |
+| 8 | +0.4% | +21.3% | +28.9% |
+| 16 | +0.4% | +20.4% | +26.8% |
+
+So doubling the resident CTAs of the K32 fold kernel changes nothing measurable
+(+0.4%): it is not occupancy-limited, it is issue-limited on the fold, which is
+also why moving the shift load into shared memory could not help.  And code4's
+146 VGPR is load-bearing - squeezing it to 128 spills 68-72 bytes per thread and
+costs a fifth of the kernel.  Both are reverted; the schedules stay as they were.
+
+
 Experiments that were tried and rejected, so they are not repeated:
 
 | experiment | result |
