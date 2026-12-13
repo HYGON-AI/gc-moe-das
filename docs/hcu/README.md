@@ -254,6 +254,31 @@ takes N128 from the first routed row, L1 needs about twelve rows per expert,
 and both switch to the MT2 schedule at twenty, where one converted weight
 fragment feeds two M tiles and the conversion count halves.
 
+### Running the routed experts from SGLang
+
+SGLang reserves a runtime slot for a standalone HCU MoE package: with
+`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe` it does `import megamoe` and calls
+`cast_to_fp8_channelwise`, `get_symm_buffer_for_mega_moe` and
+`fp8_w8a8_mega_moe` (`sglang/srt/layers/moe/mega_moe.py`).  `integrations/megamoe`
+implements that surface on top of this library, so SGLang runs unmodified:
+
+```
+SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe
+MEGAMOE_HCU_BACKEND=normal
+PYTHONPATH=<gc-moe tree>/integrations:$PYTHONPATH
+```
+
+The weights arrive as the w8a8 tensors SGLang already builds - E4M3 with one
+FP32 scale per output channel - which is also this library's native FP8
+contract.  The shim converts them once (cached by tensor identity) to the
+per-channel 4-bit code format above and runs the native kernels, so the routed
+experts use 4 bits while the surrounding plumbing stays stock.  Two properties
+matter in practice: the 4-bit stream halves the routed footprint (a 718 GiB FP8
+checkpoint becomes ~360 GiB), and the conversion is a one-off pass per weight
+set, not per token.  A kernel-level cross-check against an exact 4-bit
+dequantisation reproduces the decode at cos 0.9996, the residual being the
+per-token FP8 activation quantisation and the accumulation order.
+
 The library is compiled at first use with `hipcc` from
 `impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
 `GC_MOE_HIPCC` overrides the compiler and `GC_MOE_HCU_ARCH` overrides the
