@@ -195,7 +195,7 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     """MXFP4 ``(nibble pairs [N, K/2], UE8M0 [N, K/32])`` -> the three tensors
     the N64 kernel consumes.
 
-    Returns ``(nibbles, block shifts, per-channel fp32 scale)`` in the layout the
+    Returns ``(nibbles, block shifts, per-channel E8M0 bytes)`` in the layout the
     kernel loads: a _lane_ owns 16 contiguous nibble bytes per (N32, K64) block,
     holding two consecutive K32 blocks, and 8 contiguous shift bytes per
     (K64, N64) block.  That makes both loads the full 16 / 8 bytes wide instead
@@ -205,8 +205,10 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     that output channel, so every shift lands in [0, 13] - the 8192x span E5M2's
     five-bit exponent allows - and it is stored pre-multiplied by 4 (one E5M2
     exponent step) so the kernel folds it into the lookup table with a byte-wise
-    add.  The channel scale is ``2^p`` and puts the magnitude back in the fp32
-    epilogue, which is what keeps the table add-only.
+    add.  The channel part is exactly ``2^p``, so it ships as the same E8M0 byte
+    the source uses (``p + 127``); the epilogue puts the magnitude back with one
+    shift, which keeps the table add-only and the scale footprint one byte per
+    output column.
     """
     n, k_half = weight.shape
     k = 2 * k_half
@@ -220,7 +222,11 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     if int(shift.max()) > 13:
         raise ValueError('MXFP4 block exponents of one channel span more than '
                          '8192x; the E5M2 fold needs the shift in [0, 13]')
-    channel_scale = torch.exp2(pmin.squeeze(-1).to(torch.float32))  # [N]
+    chan = pmin.squeeze(-1) + 127                    # [N] E8M0 exponent
+    if int(chan.min()) < 1 or int(chan.max()) > 254:
+        raise ValueError('MXFP4 channel exponents do not fit E8M0 '
+                         '(2^-126 .. 2^127)')
+    channel_scale = chan.to(torch.uint8)
 
     if interleave_perm is not None:
         codes = codes[interleave_perm]
@@ -380,13 +386,13 @@ def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
 
     w1 = torch.empty((experts, rows // 32, hidden // 64, 64, 16),
                      dtype=torch.uint8, device=l1_pair[0].device)
-    w1_s = torch.empty((experts, rows), dtype=torch.float32,
+    w1_s = torch.empty((experts, rows), dtype=torch.uint8,
                        device=l1_pair[0].device)
     w1_x = torch.empty((experts, hidden // 64, rows // 64, 16, 8),
                        dtype=torch.uint8, device=l1_pair[0].device)
     w2 = torch.empty((experts, hidden // 32, intermediate // 64, 64, 16),
                      dtype=torch.uint8, device=l2_pair[0].device)
-    w2_s = torch.empty((experts, hidden), dtype=torch.float32,
+    w2_s = torch.empty((experts, hidden), dtype=torch.uint8,
                        device=l2_pair[0].device)
     w2_x = torch.empty((experts, intermediate // 64, hidden // 64, 16, 8),
                        dtype=torch.uint8, device=l2_pair[0].device)

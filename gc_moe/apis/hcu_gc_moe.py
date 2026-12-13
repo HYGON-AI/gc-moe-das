@@ -38,8 +38,8 @@ def _routed_weight(pair, experts, n, k, device, backend):
         raise ValueError('expected (packed weight, scale) or '
                          '(nibbles, exponent shifts, scale)')
     if len(pair) == 3:
-        # MXFP4 native layout: nibble stream, per K32 exponent shifts and a
-        # per-channel power-of-two scale.
+        # MXFP4 native layout: nibble stream, per-K32 exponent shifts and one
+        # per-channel E8M0 byte (the power-of-two scale 2^(byte - 127)).
         nibbles, expo, scale = pair
         if backend != 'native':
             raise ValueError('MXFP4 routed weights need the native backend')
@@ -48,7 +48,8 @@ def _routed_weight(pair, experts, n, k, device, backend):
         if nibbles.numel() != experts * n * k // 2:
             raise ValueError(f'MXFP4 nibble stream holds {nibbles.numel()} '
                              f'bytes, expected {experts * n * k // 2}')
-        check_tensor(scale, (experts, n), torch.float32, device)
+        # The per-channel part is exactly 2^p, shipped as one E8M0 byte.
+        check_tensor(scale, (experts, n), torch.uint8, device)
         return nibbles, expo, scale
     packed, scale = pair
     if backend == 'native':

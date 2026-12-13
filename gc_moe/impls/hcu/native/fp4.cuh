@@ -54,6 +54,13 @@ template <> struct hcu_b_fragment<true> {
     using type = __hip_fp8_e5m2;
 };
 
+// MXFP4's per-channel scale is exactly 2^p, shipped as one E8M0 byte: the
+// float is that byte shifted into the exponent field, so the value costs one
+// shift and the epilogue touches one byte per output column instead of four.
+__device__ __forceinline__ float hcu_chan_scale(const unsigned char* p) {
+    return __uint_as_float((unsigned)*p << 23);
+}
+
 // ---------------------------------------------------------------- MXFP4
 // The two table halves for one 8-element fragment.  ``expo`` holds the
 // pre-scaled block shifts of this fragment's two N16 tiles in bytes 0 and 1, so

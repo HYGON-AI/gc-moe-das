@@ -27,7 +27,8 @@ __device__ __forceinline__ void hcu_n128_group(
         int m0, int nm, float (*partial)[16 * 64],
         hcu_i32x4 res_a, hcu_i32x4 res_b,
         const unsigned char* wlane = nullptr,
-        const unsigned char* xlane = nullptr) {
+        const unsigned char* xlane = nullptr,
+        const unsigned char* w_chan = nullptr) {
     constexpr int TPP = 4;
     constexpr int PART_COLS = TPP * 16;
     const int frag_row = lane & 0xf;
@@ -36,6 +37,11 @@ __device__ __forceinline__ void hcu_n128_group(
     const int nt32 = N >> 5;
 #endif
     const int row00 = start + (m0 << 4);
+    // The channel scale is one E8M0 byte for MXFP4, fp32 for the general paths.
+    auto wscale = [&](int64_t idx) -> float {
+        if constexpr (MXFP4) return hcu_chan_scale(w_chan + idx);
+        else return w_scale[idx];
+    };
     DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][MTMAX][8]{};
     // K64-pair bases and their per-iteration deltas.  The loop advances the
     // pair index by one, so neither weight nor exponent address needs a
@@ -250,8 +256,8 @@ __device__ __forceinline__ void hcu_n128_group(
                                     up += partial[w2][r * PART_COLS +
                                                       u * 16 + 8 + cc + q];
                                 }
-                                gate *= xs * w_scale[sbase + cc + q];
-                                up *= xs * w_scale[sbase + 8 + cc + q];
+                                gate *= xs * wscale(sbase + cc + q);
+                                up *= xs * wscale(sbase + 8 + cc + q);
                                 gate = fminf(gate, clamp);
                                 up = fmaxf(-clamp, fminf(clamp, up));
                                 packed |= hcu_bf16_bits(
@@ -293,7 +299,7 @@ __device__ __forceinline__ void hcu_n128_group(
                                     value += partial[w2][r * PART_COLS +
                                                          u * 16 + cc + q];
                                 value *= xs *
-                                         w_scale[(int64_t)e * N + col + q];
+                                         wscale((int64_t)e * N + col + q);
                                 packed |= hcu_bf16_bits(value) << (16 * q);
                             }
                             unsigned char* dst = reinterpret_cast<unsigned char*>(
@@ -320,7 +326,7 @@ void hcu_fp8_gemm_n128_kernel(
         const __hip_fp8_e4m3* w, const float* w_scale,
         const int32_t* offsets, __hip_bfloat16* out,
         int K, int N, float clamp,
-        const unsigned char* w_expo) {
+        const unsigned char* w_expo, const unsigned char* w_chan = nullptr) {
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -357,13 +363,14 @@ void hcu_fp8_gemm_n128_kernel(
                 hcu_n128_group<FUSE_L1, WARPS, 1, 3, MXFP4, CODE4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0, 3,
-                    partial, res_a, res_b, wlane, xlane);
+                    partial, res_a, res_b, wlane, xlane, w_chan);
                 m0 += 3;
             } else {
                 hcu_n128_group<FUSE_L1, WARPS, 2, 2, MXFP4, CODE4>(
                     x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp,
                     lane, start, end, ktiles, k_per, k0, block_stride, m0,
-                    remaining, partial, res_a, res_b, wlane, xlane);
+                    remaining, partial, res_a, res_b, wlane, xlane,
+                    w_chan);
                 m0 += remaining;
             }
         } else {
@@ -371,7 +378,7 @@ void hcu_fp8_gemm_n128_kernel(
             hcu_n128_group<FUSE_L1, WARPS, KPAR, MTMAX, MXFP4, CODE4>(
                 x, x_scale, w, w_scale, out, K, N, clamp, e, g, warp, lane,
                 start, end, ktiles, k_per, k0, block_stride, m0, nm,
-                partial, res_a, res_b, wlane, xlane);
+                partial, res_a, res_b, wlane, xlane, w_chan);
             m0 += nm;
         }
     }
@@ -390,6 +397,9 @@ static int hcu_fp8_gemm_n128_launch(
         // The paired K32 packing needs an even number of blocks per expert.
         if ((k & 63) || (k >> 5) < WARPS * KPAR) return 2;
     }
+    // MXFP4 ships the per-channel scale as E8M0 bytes behind the same pointer.
+    const unsigned char* w_chan = nullptr;
+    if constexpr (MXFP4) w_chan = (const unsigned char*)w_scale;
     const dim3 grid(n / 128, experts);
     hcu_fp8_gemm_n128_kernel<FUSE_L1, WARPS, KPAR, MTMAX, HYBRID, MXFP4,
                              CODE4>
@@ -397,7 +407,7 @@ static int hcu_fp8_gemm_n128_launch(
             (const __hip_fp8_e4m3*)x, (const float*)x_scale,
             (const __hip_fp8_e4m3*)w, (const float*)w_scale,
             (const int32_t*)offsets, (__hip_bfloat16*)out, k, n, clamp,
-            (const unsigned char*)w_expo);
+            (const unsigned char*)w_expo, w_chan);
     return (int)hipGetLastError();
 }
 

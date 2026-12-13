@@ -20,8 +20,15 @@ void hcu_fp8_gemm_n64_kernel(
         __hip_bfloat16* const* peers, const int32_t* route_src,
         const int32_t* route_token, const int32_t* route_slot,
         int owner, int capacity, int topk,
-        // Used only when MXFP4: per (K32 block, output column) exponent shift.
+        // Used only when MXFP4: per (K32 block, output column) exponent shift;
+        // the per-channel E8M0 scale bytes ride behind `w_scale`.
         const unsigned char* w_expo) {
+    const unsigned char* w_chan =
+        MXFP4 ? reinterpret_cast<const unsigned char*>(w_scale) : nullptr;
+    auto wscale = [&](int64_t idx) -> float {
+        if constexpr (MXFP4) return hcu_chan_scale(w_chan + idx);
+        else return w_scale[idx];
+    };
     const int e = blockIdx.y;
     const int g = blockIdx.x;
     const int warp = threadIdx.x >> 6;
@@ -228,8 +235,8 @@ void hcu_fp8_gemm_n64_kernel(
                     const float xs = x_scale[row];
                     const int64_t sbase =
                         (int64_t)e * N + g * 64 + tile * 16;
-                    gate *= xs * w_scale[sbase + cc];
-                    up *= xs * w_scale[sbase + 8 + cc];
+                    gate *= xs * wscale(sbase + cc);
+                    up *= xs * wscale(sbase + 8 + cc);
                     gate = fminf(gate, clamp);
                     up = fmaxf(-clamp, fminf(clamp, up));
                     const float value = (gate / (1.0f + expf(-gate))) * up;
@@ -250,7 +257,7 @@ void hcu_fp8_gemm_n64_kernel(
                         value += partial[w][r * 64 + c];
                     const int col = g * 64 + c;
                     value *= x_scale[row] *
-                             w_scale[(int64_t)e * N + col];
+                             wscale((int64_t)e * N + col);
                     if constexpr (SCATTER) {
                         __hip_bfloat16* dst =
                             peers[route_src[row]] +
