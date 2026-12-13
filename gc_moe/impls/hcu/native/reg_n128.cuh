@@ -96,10 +96,9 @@ __device__ __forceinline__ void hcu_n128_group(
                                   ktp * 1024 + (uint32_t)lane * 16;
             const uint32_t bstride = (uint32_t)(ktpairs * 1024);
             uint4 raw[4];
-#pragma unroll
-            for (int s = 0; s < 4; ++s)
-                hcu_buf_load16(raw[s], res_b, boff + s * bstride);
             uint2 ex[2];
+            // Shift words first: they gate the table build, and the split waits
+            // below then guarantee them at every level.
             if constexpr (MXFP4) {
                 const uint32_t xoff =
                     (uint32_t)(g * 2 * 128) + (uint32_t)(lane & 15) * 8 +
@@ -107,11 +106,31 @@ __device__ __forceinline__ void hcu_n128_group(
                 hcu_buf_load8(ex[0], res_c, xoff);
                 hcu_buf_load8(ex[1], res_c, xoff + 128);
             }
-            hcu_buf_wait0(raw[0].x);
 #pragma unroll
-            for (int j = 0; j < KPAR; ++j) {
+            for (int s = 0; s < 4; ++s)
+                hcu_buf_load16(raw[s], res_b, boff + s * bstride);
+            // The per-block drain starts block 0's fold one memory latency
+            // earlier.  It pays for code4, whose fold is only permutes
+            // (-0.5..2.9%), but costs 0.9..1.5% on MXFP4, where the table build
+            // is long enough that the earlier start does not matter and the
+            // extra waits do - so MXFP4 keeps one drain.
 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < 4; ++s) {
+                if constexpr (CODE4) {
+                    if (s == 0) {
+                        HCU_BUF_WAITN(3, raw[0].x);
+                    } else if (s == 1) {
+                        HCU_BUF_WAITN(2, raw[0].x);
+                    } else if (s == 2) {
+                        HCU_BUF_WAITN(1, raw[0].x);
+                    } else {
+                        HCU_BUF_WAITN(0, raw[0].x);
+                    }
+                } else if (s == 0) {
+                    hcu_buf_wait0(raw[0].x);
+                }
+#pragma unroll
+                for (int j = 0; j < KPAR; ++j) {
                     const uint4 w4 = raw[s];
                     const uint2 w2 = (j == 0) ? make_uint2(w4.x, w4.y)
                                               : make_uint2(w4.z, w4.w);

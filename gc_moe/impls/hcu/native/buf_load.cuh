@@ -51,3 +51,10 @@ __device__ __forceinline__ void hcu_buf_wait0(uint32_t& tok) {
     asm volatile("s_waitcnt vmcnt(0)\n\tv_mov_b32 %0, %0"
                  : "+v"(tok) : : "memory");
 }
+
+// Partial drain: allow N loads to still be in flight, so a consumer of the
+// oldest loads can start before the rest arrive.  A macro because vmcnt needs
+// an immediate and `#N` only stringifies macro parameters.
+#define HCU_BUF_WAITN(N, TOK)                                            \
+    asm volatile("s_waitcnt vmcnt(" #N ")\n\tv_mov_b32 %0, %0"          \
+                 : "+v"(TOK) : : "memory")
