@@ -421,6 +421,7 @@ def _decode_host_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, s
 
 _PHASE_ENABLED = os.environ.get('GC_MOE_HCU_PHASE_TIME') == '1'
 _PHASE_STAMPS = []
+_PHASE_STEPS = []
 
 
 def _phase(name):
@@ -433,19 +434,28 @@ def _phase(name):
 
 
 def _phase_dump(tokens):
+    """Accumulate one step's events; print the mean per stage every 20 steps.
+
+    Nothing is synchronised inside the step, so what the events measure is the
+    GPU timeline - including any device-side wait for a peer, and including the
+    idle gaps when the host cannot feed the stream fast enough.
+    """
     if not _PHASE_ENABLED or len(_PHASE_STAMPS) < 2:
         return
-    torch.cuda.synchronize()
-    prev = _PHASE_STAMPS[0][1]
-    parts = []
-    last = prev
-    for name, ev in _PHASE_STAMPS[1:]:
-        parts.append(f'{name}={prev.elapsed_time(ev) * 1000:.1f}')
-        prev = last = ev
-    total = _PHASE_STAMPS[0][1].elapsed_time(last) * 1000
+    _PHASE_STEPS.append(list(_PHASE_STAMPS))
     _PHASE_STAMPS.clear()
-    print(f'  [phase t={tokens}] ' + ' '.join(parts) + f' total={total:.1f}',
-          flush=True)
+    if len(_PHASE_STEPS) < 20:
+        return
+    torch.cuda.synchronize()
+    acc = {}
+    for stamps in _PHASE_STEPS:
+        prev = stamps[0][1]
+        for name, ev in stamps[1:]:
+            acc.setdefault(name, []).append(prev.elapsed_time(ev) * 1000)
+            prev = ev
+    parts = ' '.join(f'{n}={sum(v) / len(v):.1f}' for n, v in acc.items())
+    print(f'  [phase t={tokens}] {parts}', flush=True)
+    _PHASE_STEPS.clear()
 
 
 def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):

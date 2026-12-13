@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -104,6 +105,24 @@ def main(*, routed_precision, shared=False):
                 step()
             torch.cuda.synchronize()
             dist.barrier(group)
+            if os.environ.get('GC_MOE_BENCH_SUBMIT') == '1':
+                # Pure host submission of the same step (nothing synchronised),
+                # then the same steps including the GPU.  If they match, the
+                # step is launch-bound rather than GPU-bound.
+                t0 = time.perf_counter()
+                for _ in range(args.iters):
+                    step()
+                submit = (time.perf_counter() - t0) / args.iters * 1e6
+                torch.cuda.synchronize()
+                wall = (time.perf_counter() - t0) / args.iters * 1e6
+                slow = torch.tensor([submit, wall], dtype=torch.float64,
+                                    device='cpu')
+                dist.all_reduce(slow, op=dist.ReduceOp.MAX, group=group)
+                if rank == 0:
+                    print(f'  submit={slow[0].item():.1f} '
+                          f'wall={slow[1].item():.1f} us  '
+                          f'({100 * slow[0].item() / slow[1].item():.0f}% host)',
+                          flush=True)
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             start.record()
