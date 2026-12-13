@@ -319,6 +319,34 @@ take the fused slab for -2%, L1 keeps N32-major for its N64 schedule - but the
 hybrid segfaulted in the accuracy harness and the modelled end-to-end gain is
 around 1%, so it is not carried.
 
+### Instruction-level parallelism in the fold: it is the op count, not the schedule
+
+The K step issues six loads (two shift words, four weight words) and the fold
+consumes one weight word per N32 block, so the drain can be split: shift words
+first, then the weights, and `vmcnt(3)`, fold block 0, `vmcnt(2)`, fold block 1,
+... so block 0's fold starts one memory latency before the last load lands.
+
+Measured (kernel level, rows/expert 2..16):
+
+| | N128 L1 | N128 L2 |
+| --- | --- | --- |
+| MXFP4, split drain | +0.9..1.5% | +0.5..1.3% |
+| code4, split drain | -0.4..1.4% | -0.9..2.9% |
+
+So it *hurts* the K32 fold: its table build is long enough that starting the
+first fold earlier buys nothing, while the three extra `vmcnt` levels cost.
+code4's fold is only permutes, so it does gain.  The kernel therefore keeps one
+`vmcnt(0)` drain for MXFP4 and uses the per-block drain for code4 only
+(`if constexpr (CODE4)`), which is neutral for MXFP4 and -0.4..2.9% for code4,
+bit-identical output.
+
+Three angles have now been measured on the fold - more CTAs per CU (+0.4%, i.e.
+no occupancy effect), the shift stream staged in shared memory (+27..125%),
+and the drain split for ILP (this table) - and none of them moves MXFP4.  What is
+left is the instruction count itself, and the shape that removes it is the
+constant table (per-channel 4-bit).
+
+
 ### Staging the K32 shift stream in shared memory: measured three ways, all worse
 
 The shift stream is only 6% of the bytes but it is a dependent load in every K
