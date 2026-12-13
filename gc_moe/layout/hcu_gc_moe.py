@@ -202,10 +202,11 @@ def _pack_mxfp4_matrix(weight, block_scale, interleave_perm=None):
     of 8 / 1.
 
     The shift is ``(e - 127) - p`` where ``p`` is the smallest block exponent in
-    that output channel, so every shift lands in [0, 6] and the kernel's
-    byte-wise add cannot carry; it is stored pre-scaled by 8 (the exponent field
-    offset) so the kernel never shifts it.  The channel scale is ``2^p`` and puts
-    the magnitude back in the epilogue.
+    that output channel, so every shift lands in [0, 13] - the 8192x span E5M2's
+    five-bit exponent allows - and it is stored pre-multiplied by 4 (one E5M2
+    exponent step) so the kernel folds it into the lookup table with a byte-wise
+    add.  The channel scale is ``2^p`` and puts the magnitude back in the fp32
+    epilogue, which is what keeps the table add-only.
     """
     n, k_half = weight.shape
     k = 2 * k_half
