@@ -209,7 +209,15 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     fused_scatter = scatter is not None
     if fused_scatter:
         if mxfp4:
-            l2_gemm = lib.hcu_gemm_l2_n64_mxfp4_scatter
+            # Only fuse where the schedule already is N64.  Forcing N64 just to
+            # get its scatter epilogue measured 5..7% slower end to end than
+            # keeping the N128 schedule and scattering in a separate pass
+            # (469.7/480.3/524.7 vs 445.5/452.0/489.1 us at 8/16/32 tokens per
+            # rank, E=192), and fusing the epilogue into N128 measured neutral
+            # at 2.7 rows per expert and 1% worse above that.
+            fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64_mxfp4
+            if fused_scatter:
+                l2_gemm = lib.hcu_gemm_l2_n64_mxfp4_scatter
         elif code4:
             fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64_code4
             if fused_scatter:
