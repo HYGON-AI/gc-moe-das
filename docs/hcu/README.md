@@ -279,6 +279,38 @@ the N128 kernel moves 393 MB in 262.5 us (1496 GB/s) where the per-channel
 format moves 375 MB in 213.3 us (1759 GB/s); removing the fold restores 1698
 GB/s.
 
+### Weight and scale layout: N32-major beats a fused K-major slab
+
+The routed weights are packed N32-major, `[E][N/32][K/64][lane 64][16]`, and the
+K32 shift bytes live in a second tensor, `[E][K/64][N/64][16][8]`.  One K step
+of a CTA therefore touches four 1 KB weight blocks `(K/64)*1024` bytes apart (80
+KB at K=5120) plus 256 B of shifts `(N/64)*128` away in another allocation.
+
+Interleaving was measured, not assumed: the packer was switched to one slab per
+K64 - all N32 weight blocks, then all N64 shift groups - so a CTA's K step is
+4 KB + 256 B contiguous and every tile of that expert reads the same slab (the
+machine's window at step k becomes one `W+S` slab instead of a 12 MB scatter,
+and the shifts share the weight pages).  Output stays bit-identical, so the
+comparison is pure layout (E=24, kernel level):
+
+| rows/exp | L1 N64 | L1 N128 | L2 N128 |
+| --- | --- | --- | --- |
+| 2 | 271.9 -> 278.5 (+2.4%) | 244.5 -> 239.5 (-2.0%) | 132.0 -> 128.3 (-2.8%) |
+| 8 | 284.5 -> 291.7 (+2.5%) | 247.6 -> 243.0 (-1.9%) | 135.8 -> 132.2 (-2.7%) |
+| 16 | 326.7 -> 330.9 (+1.3%) | 254.7 -> 250.8 (-1.5%) | 144.7 -> 141.7 (-2.1%) |
+
+N128 gains on both layers: its four fragment loads become one contiguous 4 KB
+window.  N64 loses: its two 1 KB loads are the only channel-level parallelism it
+had, and making them adjacent serialises them.  End to end with both layers
+fused the step worsens by 7..10% (474.7/497.4/522.2 us against
+444.9/452.8/489.7 at 8/16/32 tokens per rank) because L1 at those row counts is
+N64.  So the N32-major weights plus a separate exponent stream stay.
+
+A per-layer split looks attractive on paper - L2 is always N128, so it could
+take the fused slab for -2%, L1 keeps N32-major for its N64 schedule - but the
+hybrid segfaulted in the accuracy harness and the modelled end-to-end gain is
+around 1%, so it is not carried.
+
 Experiments that were tried and rejected, so they are not repeated:
 
 | experiment | result |
