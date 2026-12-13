@@ -347,6 +347,27 @@ left is the instruction count itself, and the shape that removes it is the
 constant table (per-channel 4-bit).
 
 
+### Appending the shifts to the weights: correct, and exactly neutral
+
+The nibble stream and the K32 shift stream were packed into one buffer per expert
+(`[weights N*K/2][shifts N*K/32]`, sub-layouts untouched, signalled by handing
+the same tensor in both weight slots) so that the shifts sit directly behind the
+weights instead of in a separate 26 MB allocation, and one descriptor can cover
+both.  Output is bit-identical (0.9986574554207469 / 0.9986961232476558, 8/8)
+and the kernel times are unchanged to the noise floor at every row count:
+
+| rows/exp | N128 L1 | N128 L2 |
+| --- | --- | --- |
+| 2 | 241.5 -> 241.3 | 129.9 -> 130.1 |
+| 8 | 246.0 -> 245.9 | 134.1 -> 134.1 |
+| 16 | 256.5 -> 256.5 | 145.5 -> 145.6 |
+
+Which is what the address arithmetic says: the two streams stay `N*K/2` apart
+inside the expert, each K step still touches one 1 KB weight block and one 8-byte
+shift word, and the 32-bit offsets are identical.  Removing the second
+allocation buys nothing measurable, so the packer keeps two tensors.
+
+
 ### Staging the K32 shift stream in shared memory: measured three ways, all worse
 
 The shift stream is only 6% of the bytes but it is a dependent load in every K
