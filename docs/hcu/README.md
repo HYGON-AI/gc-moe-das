@@ -205,6 +205,21 @@ costs 8 instructions per 16 elements and is exact (a power-of-two multiply only
 shifts the E5M2 exponent); everything that applies the scale later costs at
 least 13% of the whole kernel.
 
+Splitting the source's per-(channel, K32) exponent into two parts is what keeps
+the per-block work at eight instructions.  The per-channel part is an exact
+power of two (`2^p`, the smallest block exponent of that channel), so it
+multiplies the output once in the fp32 epilogue instead of riding along every
+fragment.  It is stored as the same E8M0 byte the source uses (`p + 127`), one
+byte per output column, and the epilogue rebuilds the float with a single shift
+(`byte << 23`): a 128-column tile's scale slice is then one cache line instead
+of four, and the per-element cost is a byte load instead of a 4-byte one.
+Measured end to end the byte form is neutral (445/454/489 us before and after,
+8/16/32 tokens per rank), so it is the footprint that improves, not the time -
+which is expected, because the table fold and the weight stream dominate the
+epilogue.  The per-channel-4-bit format keeps fp32 there: its scale is `amax / k`
+chosen to minimise the requantisation error, i.e. a general float, and rounding
+it to bf16 or an exponent byte would undo that choice.
+
 A full sweep of the three schedules at every routed row count confirms the
 ladder above is already the best one for this format: L1 N64 below twelve rows
 (252.8 vs 255.7 us at eight), N128 from twelve (260.0 vs 277.7 at twelve), MT2
