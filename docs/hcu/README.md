@@ -78,13 +78,21 @@ Mirrors the PPU structure with our own kernels:
   kernel, `=1` (or `GC_MOE_HCU_MT2=0`) drops to single-M.
   `GC_MOE_HCU_NTILE=128` forces N128 on both layers, `=64` disables it,
   and `=32` restores the N32 kernel; `=96` is retired and treated as auto.
-  `GC_MOE_HCU_BUF_LOAD=1` rebuilds the native library with
-  `-DHCU_BUF_LOAD=1` and switches the N64 and N128 L1 weight/activation
-  loads to asm MUBUF `buffer_load_dwordx4`/`dwordx2` (`offen`, 32-bit byte
-  offsets).  It is off by default: the buffer path saves a few VGPRs but
-  the kernels are LDS-bound, and the measured end-to-end effect is within
-  noise.  The N128 L1 hybrid drains with a full `vmcnt(0)` because partial
-  manual waits interact badly with interleaved MT2/MT3 groups.
+  The N64 and N128 weight/activation loads are asm MUBUF
+  `buffer_load_dwordx4`/`dwordx2` (`offen`, 32-bit byte offsets) by default;
+  `GC_MOE_HCU_BUF_LOAD=0` rebuilds with `-DHCU_BUF_LOAD=0` and the
+  compiler-generated global loads.  The 4-bit paths use the same instruction
+  with two resource descriptors - one for the nibble stream, one for the K32
+  shifts - and one `vmcnt(0)` per iteration before the pair is folded, so a
+  4-bit expert's buffer base is `e * N*K/2` (one byte per weight) while FP8
+  keeps `e * N*K`.  Both paths are bit-identical (verified elementwise), and the
+  32-bit offset means a launch is refused if one expert's stream would exceed
+  4 GiB.  Measured with both builds from the same tree (E=24, rows/expert
+  2..16): per-channel 4-bit gains 4.3..7.0% on both layers, MXFP4 -1.7..+0.8%
+  (noise), and end to end that is 365/374/417 us against 412/423/462 at 8/16/32
+  tokens per rank for code4, with MXFP4 unchanged.  The N128 L1 hybrid drains
+  with a full `vmcnt(0)` because partial manual waits interact badly with
+  interleaved MT2/MT3 groups.
   The per-channel GEMM splits K across four warps.  L1 gives each warp one
   contiguous K range; L2 interleaves K in `warps * KPAR` groups so the
   concurrent loads of the four warps form one compact HBM window.  Each
