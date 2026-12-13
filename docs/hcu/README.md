@@ -120,12 +120,12 @@ Mirrors the PPU structure with our own kernels:
   pull the routed rows.  Contributions live in a bf16 `contrib` buffer, which
   is exact because the per-route down output is bf16 as well.
 - `moe.py`: route construction, local expert launch, scatter and combine.
-  One decode is eight HIP kernels on the N64 path:
+  One decode is eight HIP kernels:
   `quantize_rows_fp8_ids` (input FP8 + id staging), `route_build` (activation
   flag, peer id gather, route table), `dispatch_rows_fp8` (routed row pull),
   the L1 GEMM, `quantize_routes_fp8` (SwiGLU + FP8), the L2 GEMM, `wait_done`
-  and `combine_owners`.  The N128 path adds `scatter_contrib`, because only
-  the N64 L2 writes each down row straight into the contribution buffer.
+  and `combine_owners`, plus `scatter_contrib` whenever the L2 schedule has no
+  scatter epilogue of its own.
   Three per-rank epoch flags carry readiness instead of a single barrier:
   `flags[0]` the int16 id table (published by block 0 of the quantize kernel,
   so the exchange overlaps with the quantization), `flags[2]` the local FP8
@@ -138,6 +138,24 @@ Mirrors the PPU structure with our own kernels:
   per-call zeroing of the full contribution buffer.  The decode path has no
   host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
   RCCL metadata exchange.
+
+  Only the N64 L2 schedules carry a scatter epilogue that writes each down row
+  straight into the source rank's contribution buffer.  Every other schedule
+  returns the rows and a separate `scatter_contrib` pass moves them, because
+  that measured 5..7% faster end to end than forcing N64 to get the fused
+  epilogue (E=192, 8 ranks, 8/16/32 tokens per rank: 445.5/452.0/489.1 us
+  against 469.7/480.3/524.7).  Giving the N128 epilogue a scatter store of its
+  own was measured too: neutral at 2.7 rows per expert and about 1% slower
+  above that, since its peer stores contend with the weight stream that the
+  standalone pass no longer overlaps.
+
+  The dispatch keeps one block per route row.  A source-driven fan-out (one
+  block per (source, token), reading the row once and storing it to every
+  destination) was implemented and measured: 1..3% slower end to end
+  (450.5/464.4/499.0 us against 444.9/451.8/488.5), because a token's
+  duplicate peer reads are a few hundred KB against 451 MB of routed weights
+  per step, while the fan-out serialises one block's stores where the row-wise
+  dispatch keeps one block per row.
 
 Routed experts accept either the MXFP4-derived per-channel FP8 layout or a
 grouped FP8 layout with one FP32 scale per K128 group (`--routed-fp8-group
