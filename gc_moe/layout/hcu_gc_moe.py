@@ -350,8 +350,9 @@ def pack_hcu_code4_weights(l1_pair, l2_pair):
     hidden = l1_pair[0].shape[-1] * 2
     intermediate = l2_pair[0].shape[-1] * 2
     dev = l1_pair[0].device
-    perm = (_gate_up_perm(rows, 8) if experts >= 8
-            else _gate_up_perm(rows, 16)).to(dev)
+    # The fused epilogue pairs a 16-column tile's low eight columns (gate)
+    # with its high eight (up), so the interleave is always eight rows wide.
+    perm = _gate_up_perm(rows, 8).to(dev)
     w1 = torch.empty((experts, rows // 32, hidden // 64, 64, 16),
                      dtype=torch.uint8, device=dev)
     w1_s = torch.empty((experts, rows), dtype=torch.float32, device=dev)
@@ -380,8 +381,8 @@ def pack_hcu_weights_from_mxfp4(l1_pair, l2_pair):
     intermediate = l2_pair[0].shape[-1] * 2   # stored nibbles are K/2
     rows = l1_pair[0].shape[1]
     hidden = l1_pair[0].shape[-1] * 2
-    perm = (_gate_up_perm(rows, 8) if experts >= 8 else
-            _gate_up_perm(rows, 16))
+    # Always eight rows: see the code4 packer.
+    perm = _gate_up_perm(rows, 8)
     perm = perm.to(l1_pair[0].device)
 
     w1 = torch.empty((experts, rows // 32, hidden // 64, 64, 16),

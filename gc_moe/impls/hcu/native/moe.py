@@ -72,7 +72,10 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # The MXFP4 exponent array is also 3-D, so it must not look like the
     # grouped FP8 scale layout.
     grouped = l1_weights[1].dim() == 3 and not mxfp4
-    fused_l1 = (not grouped and local_experts >= 8)
+    # 4-bit weights only exist in the fused pair layout, so they keep the
+    # fused L1 path at any expert count; FP8 keeps its row-count heuristic.
+    fused_l1 = (not grouped and
+                (local_experts >= 8 or mxfp4 or code4))
     # GEMM selection ladder, first match wins:
     #   grouped weights  -> grouped FP8 (K128 scales), L1 generic
     #   non-fused L1     -> plain per-expert GEMM for gate/up
