@@ -368,6 +368,29 @@ shift word, and the 32-bit offsets are identical.  Removing the second
 allocation buys nothing measurable, so the packer keeps two tensors.
 
 
+### Three things borrowed from DeepGEMM's decode_phased, all measured worse
+
+`decode_phased` runs one persistent kernel with whole-grid barriers and takes the
+same data direction we do (pull the activations, push the contributions, combine
+locally), so its structure is not a shortcut for us - a persistent one-launch
+version of this path was already measured at 887..1186 us against 446.  Three of
+its concrete details were still worth trying:
+
+| variant | what it changes | measured |
+| --- | --- | --- |
+| G2 pushes from a shared tile | bf16 tile armed in LDS next to `partial` (4 KB), then 16-byte stores, 16 lanes per 128-column row, rows 4 per wave | **+2%** (450/461/501 against 442/452/488 at 8/16/32) |
+| branch-free combine | validity mask in one pass, unrouted slots take weight 0 and borrow the lowest routed row, one 16-byte load per lane instead of four `bfloat162` loads | **+2%** (449/460/500 against 442/452/488) |
+| streaming peer traffic | `__builtin_nontemporal_load/store` on the scatter writes and the combine's row traffic | **+1.5..2%** on top of the above |
+
+Why each loses here: the fused push fragments a peer row across the 40
+128-column blocks that produce it, while the separate scatter pass gives one
+block a whole contiguous 10 KB row; the mask has to be rebuilt for every 8-column
+chunk, and `expert / local_experts` is a runtime integer division, so the
+"branch-free" form does twice the divisions of the branch it replaces; and the
+peer rows are small enough that keeping them in L2 is worth more than streaming
+them.  None of the three is carried.
+
+
 ### Staging the K32 shift stream in shared memory: measured three ways, all worse
 
 The shift stream is only 6% of the bytes but it is a dependent load in every K

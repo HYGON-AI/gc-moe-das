@@ -233,13 +233,16 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
     # buffer round trip.  Other L2 variants keep the separate scatter.
     fused_scatter = scatter is not None
     if fused_scatter:
+        # Only fuse where the schedule already is N64.  Forcing N64 just to get
+        # its scatter epilogue measured 5..7% slower end to end than keeping the
+        # N128 schedule and scattering in a separate pass (469.7/480.3/524.7 vs
+        # 445.5/452.0/489.1 us at 8/16/32 tokens per rank, E=192).  The N128 arm
+        # was also built (bf16 tile armed in LDS, 16-byte stores, 16 lanes per
+        # 128-column row, exactly DeepGEMM's shape) and measured +2%: with 40
+        # 128-column blocks per row the fused store fragments each peer row
+        # across blocks, while the separate pass gives one block a whole
+        # contiguous row.
         if mxfp4:
-            # Only fuse where the schedule already is N64.  Forcing N64 just to
-            # get its scatter epilogue measured 5..7% slower end to end than
-            # keeping the N128 schedule and scattering in a separate pass
-            # (469.7/480.3/524.7 vs 445.5/452.0/489.1 us at 8/16/32 tokens per
-            # rank, E=192), and fusing the epilogue into N128 measured neutral
-            # at 2.7 rows per expert and 1% worse above that.
             fused_scatter = l2_gemm is lib.hcu_gemm_l2_n64_mxfp4
             if fused_scatter:
                 l2_gemm = lib.hcu_gemm_l2_n64_mxfp4_scatter
