@@ -1,3 +1,32 @@
 GC-MoE
 Copyright (c) 2026 Alibaba Group
 Licensed under the MIT License. See LICENSE for details.
+
+Hygon original contributions
+----------------------------
+
+Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+Licensed under the MIT License. See LICENSE for details.
+
+The HCU (gfx938) routed-decode backend below is original work developed at
+Hygon.  Files that already carry an upstream notice keep it unchanged, and no
+per-file header was added.
+
+  gc_moe/impls/hcu/hip/        HIP decode path: route and dispatch kernels, the
+                               register-direct routed GEMMs (N32, N32 split-K,
+                               N64, N128, N128-MT3), 4-bit MXFP4 and
+                               per-channel code4 dequantisation, MUBUF load
+                               helpers, JIT loader, launcher, IPC state
+  gc_moe/apis/hcu_gc_moe.py    HCU entry points and weight validation
+  gc_moe/layout/hcu_gc_moe.py  weight packing for the two 4-bit layouts and the
+                               E8M0 channel scales
+  gc_moe/runtime/hcu_gc_moe.py symmetric peer buffer and stream resources
+  gc_moe/impls/hcu/mega.py     DeepGEMM MegaMoE wrapper for HCU
+  gc_moe/impls/hcu/backend.py  backend selection
+  gc_moe/hcu_gc/__init__.py    public HCU API surface
+  integrations/megamoe/        gc-moe as SGLang's `megamoe` runtime
+  scripts/run_hcu.sh           HCU test and benchmark runner
+  tests/hcu/ benchmarks/hcu/   accuracy harness and decode benchmarks
+
+Non-substantive changes (renames, comments, formatting, documentation) are not
+registered here.

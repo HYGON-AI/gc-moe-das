@@ -19,6 +19,19 @@ path.
 Test procedures, benchmark configuration, and results are in the
 [accuracy and performance guide](docs/README.md).
 
+## Project provenance
+
+This repository is a derivative work of
+[alibaba/gc-moe](https://github.com/alibaba/gc-moe). It was branched from
+upstream `main` at commit
+[`6568348`](https://github.com/alibaba/gc-moe/commit/65683481af43606df8fb81a46cc41520028f0e41)
+("build: pin deep-gemm==2.8.2+157a273.cu132 in requirements.txt", 2026-12-08).
+
+The Hygon HCU (gfx938) routed-decode backend described below is developed on
+`feat/hcu-gfx938-gc-moe`; the local `main` follows upstream `main`. Upstream
+notices and file headers are unchanged, and the Hygon original contributions are
+registered in [NOTICE](NOTICE).
+
 ## Operator overview
 
 SM100 and SM103 provide the general FP8/FP4, online ECO, NVFP4 and Kimi K3 operators.
