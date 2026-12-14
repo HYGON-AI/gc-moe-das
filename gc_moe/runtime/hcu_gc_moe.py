@@ -5,7 +5,7 @@ Two compute backends share this workspace contract:
 * ``deepgemm`` (default) owns the peer-visible buffer and launches the
   DeepGEMM MegaMoE W4A8 kernel.
 * ``native`` runs the PPU-style dispatch -> local expert -> combine path with
-  the HIP kernels compiled from ``impls/hcu/native/decode.cu``.
+  the HIP kernels compiled from ``impls/hcu/hip/decode.cu``.
 
 The backend is selected with ``GC_MOE_HCU_BACKEND`` before weights are packed
 and before the workspace is created.
@@ -18,7 +18,7 @@ import torch.distributed as dist
 
 from ..impls.hcu import mega
 from ..impls.hcu.backend import selected_backend
-from ..impls.hcu.native import loader as native_loader
+from ..impls.hcu.hip import loader as hip_loader
 from ..layout.hcu_gc_moe import HCUBufferLayout, check_weight_dimensions
 
 
@@ -104,7 +104,7 @@ class HCUGCSymmBuffer:
                                             num_topk, hidden, intermediate_hidden)
         else:
             max_routes = capacity * ranks * num_topk
-            self._native_lib = native_loader.load(self._cache_dir)
+            self._native_lib = hip_loader.load(self._cache_dir)
             # The all-reduce stays on the host because the accuracy suite uses
             # gloo; the per-rank local slice is copied to the GPU for combine.
             self._native_contrib = torch.zeros(
@@ -136,7 +136,7 @@ class HCUGCSymmBuffer:
                 (max_routes,), dtype=torch.int32, device=device)
             self._native_route_slot = torch.empty(
                 (max_routes,), dtype=torch.int32, device=device)
-            from ..impls.hcu.native import ipc
+            from ..impls.hcu.hip import ipc
             self._ipc_state = ipc.setup(self)
 
         self.x = torch.empty((capacity, hidden), dtype=torch.bfloat16, device=device)
@@ -184,5 +184,5 @@ class HCUGCSymmBuffer:
         self._native_down = None
         state, self._ipc_state = self._ipc_state, None
         if state is not None:
-            from ..impls.hcu.native import ipc
+            from ..impls.hcu.hip import ipc
             ipc.destroy(state)

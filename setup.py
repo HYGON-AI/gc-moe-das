@@ -59,6 +59,6 @@ if __name__ == '__main__':
         ),
         python_requires='>=3.10',
         package_data={'gc_moe.impls.ppu': ['*.cu', '*.cuh'],
-                      'gc_moe.impls.hcu.native': ['*.cu', '*.cuh']},
+                      'gc_moe.impls.hcu.hip': ['*.cu', '*.cuh']},
         zip_safe=False,
     )

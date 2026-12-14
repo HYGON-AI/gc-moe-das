@@ -535,7 +535,7 @@ dequantisation reproduces the decode at cos 0.9996, the residual being the
 per-token FP8 activation quantisation and the accumulation order.
 
 The library is compiled at first use with `hipcc` from
-`impls/hcu/native/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
+`impls/hcu/hip/decode.cu` and cached under `~/.cache/gc_moe/hcu`.
 `GC_MOE_HIPCC` overrides the compiler and `GC_MOE_HCU_ARCH` overrides the
 target (default `gfx938`).
 

@@ -214,8 +214,8 @@ def _launch(config, y, sym_buffer, stats):
             _shared_expert(y, tokens, sym_buffer, config.shared, config.clamp)
         _update_stats(sym_buffer, tokens, stats)
     else:
-        from ..impls.hcu.native import moe as native_moe
-        native_moe.decode(y, sym_buffer, config.routed_l1, config.routed_l2,
+        from ..impls.hcu.hip import moe as hip_moe
+        hip_moe.decode(y, sym_buffer, config.routed_l1, config.routed_l2,
                           config.clamp, stats)
         if config.shared is not None:
             _shared_expert(y, tokens, sym_buffer, config.shared, config.clamp)
