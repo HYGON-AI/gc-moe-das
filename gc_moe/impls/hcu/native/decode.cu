@@ -796,11 +796,11 @@ extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
 
 #include "buf_load.cuh"
 #include "fp4.cuh"
-#include "reg.cuh"
-#include "reg_n32_sk.cuh"
-#include "reg_n64.cuh"
-#include "reg_n128.cuh"
-#include "reg_n128_mt3i.cuh"
+#include "gemm_n32.cuh"
+#include "gemm_n32_sk.cuh"
+#include "gemm_n64.cuh"
+#include "gemm_n128.cuh"
+#include "gemm_n128_mt3i.cuh"
 
 extern "C" int hcu_gemm_l1(const void* x, const void* x_scale, const void* w,
                                const void* w_scale, const void* offsets, void* out,

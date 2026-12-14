@@ -1,6 +1,6 @@
 // N128 L2 MT3 with 4-way interleaved K.
 //
-// Same tile shape and epilogue as reg_n128.cuh, but warp w takes K32 block
+// Same tile shape and epilogue as gemm_n128.cuh, but warp w takes K32 block
 // (g * WARPS + w) * KPAR + j.  At any step the four warps read adjacent
 // K32 blocks, so the concurrent HBM window is one contiguous 4 KB region
 // instead of four ranges k_per*1KB apart.  KPAR1 keeps each warp's slice

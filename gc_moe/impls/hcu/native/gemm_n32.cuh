@@ -1,5 +1,9 @@
 // Register-direct FP8 GEMM tile body and the plain per-(expert, N32) kernel.
 //
+// The family is `gemm_n<TILE>`: the number is the output columns one CTA
+// covers (32 / 64 / 128).  Weights are read in the fragment-interleaved
+// register layout, so they never pass through LDS.
+//
 // Weights use the fragment-interleaved layout produced by
 // ``tile_fp8_weights_reg``: for every (expert, N32 tile, K32 tile) the 1024
 // bytes are stored as 64 lanes x 16 bytes, and each lane's 16 bytes contain
