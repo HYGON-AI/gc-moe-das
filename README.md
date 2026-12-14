@@ -1,378 +1,329 @@
-# GC (Green Context) MoE
+# GC (Green Context) MoE — das
 
-GC MoE accelerates mixture-of-experts inference with low-precision decode and real-time load balance for NVIDIA GPUs, Hygon HCUs and Sail PPUs.
+GC MoE accelerates mixture-of-experts inference with low-precision decode and
+real-time load balance. This repository centres the **Hygon HCU (gfx938 /
+BW1100)** routed-decode backend: one expert-parallel decode step runs per-token
+activation quantization, a routed dispatch across ranks over HIP IPC peer
+buffers, the W1 / SwiGLU / W2 expert GEMMs and the weighted combine. Two engines
+share the same `gc_moe.hcu_gc` API — a precompiled gfx938 DeepGEMM MegaMoE kernel
+(default) and in-repo HIP kernels JIT-compiled with `hipcc`.
 
-The CuTe DSL backend uses Green Contexts and CUDA Graphs to overlap token
-dispatch with Tensor Core computation. It supports FP8/FP4 decode on Hopper
-and Blackwell. On Blackwell, it also supports NVFP4, a dedicated Kimi K3 path
-with BF16 shared experts, and ECO for real-time expert load balancing.
+The upstream project also ships NVIDIA (SM90 / SM100 / SM103 / SM120) and Sail
+PPU backends. They are unchanged here and only summarised at the end; see
+[docs/README.md](docs/README.md) and the
+[upstream repository](https://github.com/alibaba/gc-moe) for them.
 
-On Sail ZW-M890P, the backend uses Tensor Cells for W4A4 and W4A8 routed decode.
-An optional fused W8A8 PTPC shared expert can run on a side stream alongside
-routed computation.
+## Upstream Attribution
 
-The CUDA and PPU backends ship in a single Python wheel and JIT-compile their
-kernels on first use. The HCU backend defaults to precompiled gfx938 DeepGEMM
-MegaMoE W4A8 kernels and also provides a HIP FP8 MMA + IPC reference decode
-path.
+This repository is based on the following fixed upstream baseline:
 
-Test procedures, benchmark configuration, and results are in the
-[accuracy and performance guide](docs/README.md).
+- Upstream project: GC MoE (Green Context MoE)
+- Upstream repository: <https://github.com/alibaba/gc-moe.git>
+- Upstream branch: `main`
+- Upstream tag: none — the baseline is pinned by commit
+- Upstream commit: `65683481af43606df8fb81a46cc41520028f0e41`
+  ("build: pin deep-gemm==2.8.2+157a273.cu132 in requirements.txt", 2026-12-08)
+- Upstream license: MIT
 
-## Project provenance
+HCU adaptations, modifications, and original contributions by Hygon Information
+Technology Co., Ltd. are licensed under the MIT License.
 
-This repository is a derivative work of
-[alibaba/gc-moe](https://github.com/alibaba/gc-moe). It was branched from
-upstream `main` at commit
-[`6568348`](https://github.com/alibaba/gc-moe/commit/65683481af43606df8fb81a46cc41520028f0e41)
-("build: pin deep-gemm==2.8.2+157a273.cu132 in requirements.txt", 2026-12-08).
+Modified by Hygon Information Technology Co., Ltd. Original copyright notices and
+license terms from the upstream GC MoE project are retained.
 
-The Hygon HCU (gfx938) routed-decode backend described below is developed on
-`feat/hcu-gfx938-gc-moe`; the local `main` follows upstream `main`. Upstream
-notices and file headers are unchanged, and the Hygon original contributions are
-registered in [NOTICE](NOTICE).
+The Hygon HCU (gfx938) work is developed on `feat/hcu-gfx938-gc-moe`; the local
+`main` follows upstream `main`, and no per-file headers were added.
 
-## Operator overview
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
-SM100 and SM103 provide the general FP8/FP4, online ECO, NVFP4 and Kimi K3 operators.
-SM90 and SM120 each have a dedicated operator. Each CUDA figure shows (a) the
-work of every graph role and (b) how the roles overlap across the two Green
-Contexts: solid bars are role execution, dashed arrows completion joins and
-dotted arrows data gates.
+## Requirements
 
-**`fp8_fp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
-roles on two Green Contexts; combine joins both.
-
-![Roles and Green Context parallelism of fp8_fp4_gc_moe on SM100](assets/fp8_fp4_gc_moe.png)
-
-**`fp8_fp4_gc_moe_eco`** — SM100 (compute capabilities 10.0 and 10.3), with
-online replica quotas based on the live logical routes and a prepacked
-`EcoMeta` placement. Dispatch and Compute overlap single-copy work with
-replica planning. The figure shows planning fused into Dispatch. By
-default, a standalone plan runs on the compute partition and also joins
-at Combine.
-
-![Online ECO replica planning, dispatch, expert compute, and combine on two Green Contexts](assets/fp8_fp4_gc_moe_eco.png)
-
-**`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
-roles on two Green Contexts; combine joins both.
-
-![NVFP4 dispatch, routed and shared compute, and combine on two Green Contexts](assets/nvfp4_nvfp4_gc_moe.png)
-
-**`fp8_fp4_gc_moe_k3`** — SM100 (compute capabilities 10.0 and 10.3), five
-base roles for live input rows. Front feeds Router, and Router feeds Dispatch.
-On Green Contexts, Compute waits for Front completion unless early shared
-enables a programmatic dependency. Finalize joins Dispatch and Compute. If Routed Assist runs,
-it follows Dispatch and Finalize joins Assist and Compute. Split-K adds a
-Reduce node after Finalize. A rank with zero physical input rows runs Dispatch,
-Compute and Finalize to publish and retire the workspace.
-
-![Roles and Green Context parallelism of fp8_fp4_gc_moe_k3 on SM100](assets/fp8_fp4_gc_moe_k3.png)
-
-**`sm90_fp8_fp4_gc_moe`** — SM90 (`sm_90a`), five roles on two Green
-Contexts with the shared-expert phase split into dedicated L1 and L2 GEMM
-roles in the split schedule shown. On Green Contexts, Dispatch and SE L1 can
-start independently. A bounded SE L2 can use a launch-order edge from SE L1. Combine joins all local producers.
-
-![Roles and Green Context parallelism of sm90_fp8_fp4_gc_moe on SM90](assets/sm90_fp8_fp4_gc_moe.png)
-
-**`sm120_fp8_fp4_gc_moe`** — SM120 (compute capability 12.0), three roles on
-two Green Contexts. Dispatch and Compute are independent graph roots in
-Green mode. Routed Compute waits for the expert counters from Dispatch.
-
-![Roles and Green Context parallelism of sm120_fp8_fp4_gc_moe on SM120](assets/sm120_fp8_fp4_gc_moe.png)
-
-The Sail diagrams show the main stream and an optional shared expert on a side
-stream when the scheduler overlaps the two.
-
-**`ppu_fp4_fp4_gc_moe`** runs W4A4 routed experts on Sail ZW-M890P. The W1
-epilogue applies the route weight before requantizing the SwiGLU output to
-MXFP4 for W2.
-
-![W4A4 PPU dispatch, routed and shared compute, and combine on Sail streams](assets/ppu_fp4_fp4_gc_moe.png)
-
-**`ppu_fp8_fp4_gc_moe`** runs W4A8 routed experts on Sail ZW-M890P. W2
-consumes per-token FP8 activations, and Combine applies the route weights to
-the returned BF16 rows.
-
-![W4A8 PPU dispatch, routed and shared compute, and combine on Sail streams](assets/ppu_fp8_fp4_gc_moe.png)
-
-## Quick start
-
-### CUDA requirements
-
-- Linux and an NVIDIA Hopper or Blackwell GPU. The Hopper SM90 path uses
-  `sm_90a` kernels and has validation results on H20, H100 and H200. The
-  Blackwell SM100 path supports compute capabilities 10.0 and 10.3, selecting
-  `sm_100f` or `sm_103f`, respectively. The SM120 path uses `sm_120a`
-  kernels and is validated on RTX PRO 5000 (compute capability 12.0).
-- A CUDA driver supporting Green Contexts. Multi-GPU execution also requires
-  peer-accessible GPUs and PyTorch symmetric memory, with one process per GPU.
-  On SM120, `GC_MOE_SM120_TRANSPORT=nccl` lifts the peer-access requirement:
-  peers without a load/store path are reached over the NIC through NCCL GIN.
-  This includes peers on other hosts, so expert parallelism can span hosts
-  (validated at EP16 on two 8-GPU hosts); `p2p` is limited to one host.
-  This needs NCCL 2.32 and nccl4py with its CuTe DSL device bindings.
+- Hygon BW1100 (gfx938) GPUs with DTK/ROCm: `hipcc`, `rocm-smi`, and a PyTorch
+  build whose `torch.version.hip` is set. Validated on 8 GPUs in one node
+  (expert parallelism 8) with DTK 25.10 and `torch 2.11`.
+- Peer-accessible GPUs: the decode path exchanges routed rows and contributions
+  through HIP IPC peer buffers, one process per GPU.
 - Python 3.10 or later.
-- A CUDA Toolkit assembler, resolved at `/usr/local/cuda/bin/ptxas` by default. The validated
-  assembler is ptxas 13.2.78.
+- For the default backend, a gfx938 DeepGEMM wheel whose
+  `deepgemm.mega.SymmBuffer` accepts `mode="w4a8"` — or an extracted tree passed
+  through `GC_MOE_HCU_DEEPGEMM`. The native backend needs no DeepGEMM.
+- Native kernels need DTK headers with `du_mma.h`/`du_mma.hpp` (the FP8 MMA
+  builtins).
 
-The CUDA package versions are pinned in [requirements.txt](requirements.txt).
+The validated geometry is `hidden = 5120`, `intermediate = 2304`, `topk <= 6`;
+`hidden / intermediate = 6144 / 2048` is also supported by the DeepGEMM backend.
+The 4-bit native path supports any expert count, including 6 experts per rank.
 
-### Installation
+## Quantization formats
 
-The same wheel contains all backends. Run the installation commands from the
-repository root. For CUDA, install the pinned dependencies from
-`requirements.txt`.
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-For PPU, activate the Sail SDK 2.2.0 environment with Sail PyTorch.
-
-For Hygon HCU (gfx938/BW1100), activate DTK/ROCm. The default `deepgemm`
-backend needs a gfx938 DeepGEMM wheel whose `deepgemm.mega` supports
-`mode="w4a8"`; point `GC_MOE_HCU_DEEPGEMM` at that tree when it is not the
-default `deepgemm`. The `native` backend uses the HIP FP8 MMA kernels and HIP
-IPC peer buffers compiled from the repository and needs only DTK/hipcc.
-
-```bash
-source /opt/dtk/env.sh
-export GC_MOE_HCU_DEEPGEMM=/path/to/deepgemm-gfx938
-export GC_MOE_HCU_BACKEND=deepgemm   # or native
-```
-
-Build and install the wheel in the target environment.
-
-```bash
-bash build.sh
-python -m pip install dist/*.whl
-```
-
-`build.sh` uses `python` from `PATH` and replaces the existing `build/`, `dist/`
-and package metadata directories. Kernel compilation happens when the operator
-first encounters a new configuration. The CUDA JIT uses the assembler at
-`/usr/local/cuda/bin/ptxas` by default. Set `GC_MOE_PTXAS` to select another
-assembler compatible with the generated PTX.
-
-For editable development, use `python -m pip install -e .` instead of installing
-the wheel. Wheel versions include the Git revision for a clean tree, or
-`+local` for a dirty tree or a source copy without Git metadata. Set
-`GC_MOE_USE_LOCAL_VERSION=0` to build the plain public version.
-
-## Interfaces
-
-The public entry points are exported from `gc_moe`. SM100 and SM103 use the following
-allocation, weight transform and execution interfaces.
-
-| Interface | Purpose |
-| --- | --- |
-| `GCSymmBuffer` | Own SM100 input views, peer addresses and workspace storage. |
-| `fp8_fp4_gc_moe` | Write routed-expert output, optionally including shared experts, into `y`. |
-| `get_block_m_for_gc_moe` | Query the token block size for SM100 and SM120 shared-input scale staging. |
-| `get_symm_buffer_for_gc_moe` | Allocate and rendezvous the symmetric input and workspace buffers. |
-| `transform_weights_for_gc_moe` | Convert quantized routed or shared weights to the required layout. |
-| `GCECOSymmBuffer` | Own ECO input views, peer addresses and workspace storage. |
-| `fp8_fp4_gc_moe_eco` | Write routed and optional fused shared-expert outputs into `y`, using online replica quotas when `eco_meta` is supplied. |
-| `get_block_m_for_gc_moe_eco` | Query the routed Block M, or pass `shared=True` for the shared-expert Block M. |
-| `get_symm_buffer_for_gc_moe_eco` | Allocate and rendezvous the symmetric workspace for the physical routed slots. |
-| `transform_weights_for_gc_moe_eco` | Pack slot-ordered routed FP4 or shared FP8 weights and scales. |
-| `build_eco_meta` | Pack a physical-to-logical expert placement into an `EcoMeta` tensor. |
-| `validate_eco_meta` | Validate packed ECO routing tables and their workspace geometry. |
-| `NVFP4GCSymmBuffer` | Own NVFP4 input views, activation scales, peer addresses and workspace storage. |
-| `nvfp4_nvfp4_gc_moe` | Write routed NVFP4 expert output, optionally including FP8 shared experts, into `y`. |
-| `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)`. Pass the workspace geometry for the launch’s routed tile. The five-argument form returns the legacy routed estimate and the same `shared_m` for staging `shared_l1_acts_sf`. |
-| `get_symm_buffer_for_gc_moe_nvfp4` | Allocate and rendezvous the NVFP4 input and workspace buffers. |
-| `transform_weights_for_gc_moe_nvfp4` | Prepare routed NVFP4 weight triplets or shared FP8 weight pairs for the operator. |
-| `GCK3SymmBuffer` | Own K3 input views, peer addresses and workspace storage. |
-| `fp8_fp4_gc_moe_k3` | Run K3 from BF16 post-attention hidden states through routing, SiTU experts, and the projected sum with an optional prefix. |
-| `get_block_m_for_gc_moe_k3` | Query the routed token block size for the expert-parallel group and local token count. |
-| `get_symm_buffer_for_gc_moe_k3` | Allocate and rendezvous the K3 input and workspace buffers. |
-| `transform_weights_for_gc_moe_k3` | Pack routed FP4 weight pairs or dense BF16 shared weights into the K3 slice-major layout. |
-
-Hopper uses separate SM90 interfaces, also exported from `gc_moe`:
-
-| Interface | Purpose |
-| --- | --- |
-| `SM90GCSymmBuffer` | Own the independent SM90 input views, peer addresses and workspace storage. |
-| `sm90_fp8_fp4_gc_moe` | Write Hopper routed-expert output, optionally including fused shared experts, into `y`. |
-| `get_symm_buffer_for_gc_moe_sm90` | Allocate and rendezvous the Hopper input and workspace buffers. |
-| `transform_weights_for_gc_moe_sm90` | Convert routed MXFP4 or shared FP8 weights to the SM90 layout. |
-
-SM120 (compute capability 12.0) has separate interfaces.
-
-| Interface | Purpose |
-| --- | --- |
-| `SM120GCSymmBuffer` | Own SM120 input views, peer addresses and workspace storage. |
-| `sm120_fp8_fp4_gc_moe` | Write SM120 routed and optional fused shared output into `y`. |
-| `get_symm_buffer_for_gc_moe_sm120` | Allocate and rendezvous the SM120 workspace. |
-| `transform_weights_for_gc_moe_sm120` | Convert quantized routed or shared weights for SM120. |
-
-The Sail ZW-M890P interfaces are available from `gc_moe.ppu_gc` and
-re-exported by `gc_moe`.
-
-| Interface | Purpose |
-| --- | --- |
-| `PPUGCSymmBuffer` | Own caller-staged inputs, peer mailboxes and local decode scratch. |
-| `ppu_fp4_fp4_gc_moe` | Run W4A4 decode with a `routed_precision="fp4_fp4"` workspace and write BF16 output into `y`. |
-| `ppu_fp8_fp4_gc_moe` | Run W4A8 decode with a `routed_precision="fp8_fp4"` workspace and write BF16 output into `y`. |
-| `get_symm_buffer_for_gc_moe_ppu` | Allocate a PPU workspace for the selected routed precision and expert-parallel group. |
-| `transform_weights_for_gc_moe_ppu` | Pack routed MXFP4 weights or W8A8 PTPC shared weights into the Tensor Cell layout. |
-
-Pack each routed weight set once with
-`transform_weights_for_gc_moe_ppu(..., routed_precision=workspace.routed_precision)`.
-Stage activations, scales and top-k routes into the workspace before decode.
-All ranks call decode in the same order with a common `num_tokens_bound`.
-The scheduler selects tiles using the expert geometry and that bound.
-
-For a W8A8 PTPC shared expert, allocate the workspace with
-`num_shared_experts=1` and `shared_fp8_fp8_ptpc=True`. Pass E4M3 weights and FP32
-per-channel scales to the packer with `routed_precision` omitted. Supply the
-packed pairs as `shared_l1_weights` and `shared_l2_weights` to either decode API.
-See the [W4A8 PPU API example](docs/ppu/zw-m890p_w4a8_gc_moe.md).
-
-The Hygon gfx938 (BW1100) interfaces are available from `gc_moe.hcu_gc` and
-re-exported by `gc_moe`.  The HCU path uses the gfx938 DeepGEMM MegaMoE W4A8
-kernel; the PPU implementation is unchanged.
-
-| Interface | Purpose |
-| --- | --- |
-| `HCUGCSymmBuffer` | Own BF16 activation staging, top-k routes and the selected backend workspace. |
-| `hcu_fp4_fp4_gc_moe` | Run the selected HCU decode engine with a `routed_precision="fp4_fp4"` workspace and write BF16 output into `y`. |
-| `hcu_fp8_fp4_gc_moe` | Run the selected HCU decode engine with a `routed_precision="fp8_fp4"` workspace and write BF16 output into `y`. |
-| `get_symm_buffer_for_gc_moe_hcu` | Allocate an HCU workspace for the selected routed precision and expert-parallel group. |
-| `transform_weights_for_gc_moe_hcu` | DeepGEMM packs routed MXFP4 weights as signed INT4/HIPC N32; the native backend requantizes them to per-channel FP8 E4M3. FP8 shared weights pass through. |
-
-HCU stages BF16 activations and top-k routes into the workspace.  The
-DeepGEMM backend quantizes them to INT8 and runs W4A8; the native backend
-quantizes them to FP8, runs `du_mma` FP8 MMA kernels and exchanges routed rows
-and contributions over HIP IPC peer buffers.  Set
-`GC_MOE_HCU_BACKEND=deepgemm` (default) or `GC_MOE_HCU_BACKEND=native`.  See
-the [HCU guide](docs/hcu/README.md) for requirements, supported geometries and
-test commands.
-
-### Input contract
-
-For `fp8_fp4_gc_moe`, let `H` and `I` be the hidden and intermediate sizes,
-`E` the total routed experts, `P` the number of ranks, and `T = y.shape[0]`
-the local token count.
-
-| Tensor | Shape | Type |
-| --- | --- | --- |
-| `buffer.x[:T]` | `[T, H]` | `torch.float8_e4m3fn` |
-| `buffer.x_sf[:T]` | `[T, H / 128]` | `torch.int32`, four K32 UE8M0 scales per value |
-| `buffer.topk_idx[:T]` | `[T, topk]` | `torch.int64`, global expert IDs |
-| `buffer.topk_weights[:T]` | `[T, topk]` | `torch.float32` |
-| `y` | `[T, H]` | Contiguous `torch.bfloat16` |
-| `cumulative_local_expert_recv_stats` (optional) | `[E / P]` | Contiguous `torch.int32`, zero before a new accumulation interval |
-
-Use CUDA tensors with `recipe=(1, 1, 32)` and `activation='swiglu'`. Use a
-positive `H` divisible by 256 and a positive `I` divisible by 128 with
-`I <= 4096`. Distribute `E <= 2048` evenly across ranks with at most 512 experts
-per rank. Require `topk >= 1` and `topk + bool(num_shared_experts) <= 32`.
-Use `buffer.num_max_tokens_per_rank` for the actual workspace capacity.
-See the [host interface](gc_moe/apis/gc_moe.py) for layout and alignment checks.
-
-Pass quantized `(data, scales)` pairs to `transform_weights_for_gc_moe`.
-Routed W1 and W2 store two FP4 values per `torch.int8` byte, with contiguous
-shapes `[E / P, 2 * I, H / 2]` (gate rows first) and `[E / P, H, I / 2]`.
-Supply MN-major, TMA-aligned weight scales.
-
-Pack each weight set once outside CUDA Graph capture and reuse the returned
-pairs. Order source writes, packing and decode across streams. Serialize use
-of each workspace, keep captured storage alive and recapture if storage or
-layout changes. Retire graphs and outstanding GPU work before destroying the
-workspace.
+HCU takes BF16 activations and MXFP4 or FP8 weights, and chooses the engine's
+internal operands itself.
 
 ### Routed experts
 
-Initialize the process group and select the local CUDA device before allocation.
-All ranks participate in allocation and decode. This example uses prequantized
-inputs and routed weights.
+| Format | Weight storage | Scale granularity | Activations | Engine |
+| --- | --- | --- | --- | --- |
+| **MXFP4** (checkpoint native) | E2M1, two values per byte, N32/K64 tiled | one E8M0 byte per K32 block **and** one E8M0 byte per output channel | FP8 E4M3 per token | native |
+| **code4** | 4-bit codes, one value per nibble, requantized at load | one FP32 per output channel | FP8 E4M3 per token | native |
+| **FP8** | E4M3 per channel or per K128 group | FP32 per channel / per K128 group | FP8 E4M3 per token | native |
+| **W4A8** | signed INT4, DeepGEMM HIPC N32 | DeepGEMM's own | INT8 per token | DeepGEMM |
+| **W8A8** | E4M3, 7D pair32 layout | FP32 per channel | FP8 per token | DeepGEMM |
 
-```python
-import torch
-import gc_moe
+MXFP4 keeps the checkpoint's block scale, so it is the choice when the original
+`K32` scale semantics must be preserved; the per-channel scale is exactly
+`2^p`, shipped as a single E8M0 byte and rebuilt in the epilogue with one shift.
+`code4` requantizes the same weights once at startup with a per-channel optimum
+clip and needs no exponent stream, which removes the per-fragment table build
+from the K loop — measured as the fastest of the three 4-bit/FP8 engines (see
+below). Both native 4-bit formats read their weights through MUBUF
+`buffer_load` instructions by default; `GC_MOE_HCU_BUF_LOAD=0` builds the
+compiler-generated global-load variant instead.
 
-buffer = gc_moe.get_symm_buffer_for_gc_moe(group, E, capacity, topk, H, I)
-w1, w2 = gc_moe.transform_weights_for_gc_moe(l1_weights, l2_weights)
-T = x_fp8.shape[0]
+### Activations and output
 
-def stage_routed(workspace):
-    workspace.x[:T].copy_(x_fp8)
-    workspace.x_sf[:T].copy_(x_sf)
-    workspace.topk_idx[:T].copy_(topk_idx)
-    workspace.topk_weights[:T].copy_(topk_weights)
+- Inputs are staged as BF16 (`workspace.x`); the native backend quantizes each
+  token row to FP8 E4M3 with a per-token scale, the DeepGEMM W4A8 kernel to INT8.
+- The intermediate activation after SwiGLU is quantized to FP8 in the fused L1
+  epilogue.
+- Output `y` is contiguous BF16, already weighted and summed over `topk`.
 
-stage_routed(buffer)
-y = torch.empty((T, H), dtype=torch.bfloat16, device=x_fp8.device)
-gc_moe.fp8_fp4_gc_moe(y, w1, w2, buffer, activation_clamp=10.0)
+### Shared experts
+
+A fused shared expert is available (`num_shared_experts`). E4M3 weights are
+dequantized once per weight pointer and run as BF16 GEMMs on the same stream, so
+the shared path does not change the routed quantization.
+
+### Accuracy
+
+The accuracy harness (`tests/hcu`) compares against a PyTorch reference built
+from the same MXFP4 source. On 8 GPUs, `dsv4.1-flash-192` (`H/I = 5120/2304`,
+`topk = 6`, 24 experts per rank):
+
+| Format | cosine @ 8 tokens/rank | cosine @ 64 tokens/rank | ranks passing |
+| --- | --- | --- | --- |
+| MXFP4 | 0.9986574554207469 | 0.9986961232476558 | 8/8 |
+| code4 | 0.9986775329968913 | 0.9986985059573357 | 8/8 |
+
+The cross-format spread is at the 1e-4 level (MXFP4 versus code4 kernel outputs
+agree to cosine 0.999645 on identical weights), and the output guard reports no
+non-finite values.
+
+## Build
+
+`bash build.sh` builds one wheel that contains every backend; HCU kernels are
+compiled on first use, not at wheel build time.
+
+```bash
+bash build.sh                 # writes dist/*.whl
+python -m pip install dist/*.whl
+
+# editable development instead of a wheel
+python -m pip install -e .
 ```
 
-### Fused shared experts
+The native HIP kernels are compiled by `hipcc` from
+`gc_moe/impls/hcu/hip/decode.cu` the first time a configuration is seen, and
+cached under `~/.cache/gc_moe/hcu`. Relevant knobs:
 
-Set `num_shared_experts=S` and pack the shared FP8 weight pairs separately.
-The W1 and W2 inputs have shapes `[2 * S * I, H]` and `[H, S * I]`.
-Use `shared_recipe=(1, 1, 32)` or `(1, 128, 128)`. For K128 weights, expand
-the scales to one packed row per output row before packing.
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `GC_MOE_HIPCC` | `hipcc` from `PATH` | Compiler used for the native kernels |
+| `GC_MOE_HCU_ARCH` | `gfx938` | Target architecture passed to `hipcc` |
+| `GC_MOE_HCU_BUF_LOAD` | `1` | `1` uses MUBUF `buffer_load` (default), `0` the compiler's global loads |
+| `GC_MOE_HCU_DEEPGEMM` | unset | Prepend an extracted gfx938 DeepGEMM tree to `PYTHONPATH` in `scripts/run_hcu.sh` |
 
-Shared activation scales use K32 for either recipe. Stage
-`shared_l1_acts_sf` using the block size for the current token count.
-The example below adds one shared expert using prepared K128 weights.
+## Install and select the engine
+
+```bash
+source /opt/dtk/env.sh
+export LD_LIBRARY_PATH=/opt/mpi/lib:${LD_LIBRARY_PATH:-}
+
+# optional: gfx938 DeepGEMM wheel for the default backend
+python -m pip install --force-reinstall --no-deps /path/to/deepgemm-*-gfx938.whl
+
+export GC_MOE_HCU_BACKEND=deepgemm   # default
+export GC_MOE_HCU_BACKEND=native     # in-repo HIP kernels
+```
+
+Select the backend **before** packing weights and creating the workspace: the
+packer and the workspace both read it, and mixing them raises a layout error.
+
+## Quick start
 
 ```python
-se_buffer = gc_moe.get_symm_buffer_for_gc_moe(
-    group, E, capacity, topk, H, I, num_shared_experts=1,
+from gc_moe import (
+    get_symm_buffer_for_gc_moe_hcu,
+    hcu_fp8_fp4_gc_moe,
+    transform_weights_for_gc_moe_hcu,
 )
-sw1, sw2 = gc_moe.transform_weights_for_gc_moe(shared_l1_weights, shared_l2_weights)
-stage_routed(se_buffer)
 
-block_m = gc_moe.get_block_m_for_gc_moe(
-    group.size(), E, se_buffer.num_max_tokens_per_rank, T, topk,
-)
-t = torch.arange(T, device=x_fp8.device)
-u = t % block_m
-rows = ((t // block_m) * ((block_m + 127) // 128 * 128)
-        + (u // 128) * 128 + (u % 32) * 4 + (u // 32 % 4))
-se_buffer.shared_l1_acts_sf.zero_()
-se_buffer.shared_l1_acts_sf[rows] = x_sf
+# export GC_MOE_HCU_BACKEND=deepgemm   # or native
+packed_l1, packed_l2 = transform_weights_for_gc_moe_hcu(
+    (l1_weight, l1_scale), (l2_weight, l2_scale),
+    routed_precision='fp8_fp4')
 
-gc_moe.fp8_fp4_gc_moe(
-    y, w1, w2, se_buffer, shared_l1_weights=sw1, shared_l2_weights=sw2,
-    shared_recipe=(1, 128, 128), activation_clamp=10.0,
-)
+workspace = get_symm_buffer_for_gc_moe_hcu(
+    group, num_experts, capacity, topk, hidden, intermediate,
+    routed_precision='fp8_fp4')
+
+# BF16 staging; the native kernel quantizes to FP8 internally, the DeepGEMM
+# W4A8 kernel to INT8.
+workspace.x[:tokens].copy_(x[:tokens])
+workspace.topk_idx[:tokens].copy_(topk_idx[:tokens])
+workspace.topk_weights[:tokens].copy_(topk_weights[:tokens])
+
+out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device='cuda')
+hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
+                   activation_clamp=10.0, num_tokens_bound=capacity)
 ```
+
+For the 4-bit native path use `routed_precision='fp4_fp4'` and set
+`GC_MOE_HCU_MXFP4=1` (checkpoint K32 block scale) or `GC_MOE_HCU_CODE4=1`
+(per-channel table) before packing. Every rank must call decode in the same
+order with a common `num_tokens_bound`. The native backend uses HIP IPC buffers, device epoch flags
+and device-built route tables for publication, dispatch and contribution
+readiness — no host read-back or host barrier on the decode path. Graph capture
+is not supported yet.
+
+To serve from SGLang, install the `integrations/megamoe` package and set
+`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe`; it exposes exactly the three entry points
+SGLang's HCU MoE layer calls. See [docs/hcu/README.md](docs/hcu/README.md#running-the-routed-experts-from-sglang).
+
+## Testing
+
+`scripts/run_hcu.sh` launches one process per GPU through
+`torch.distributed.run`; `test` runs the accuracy harness, `bench` the decode
+benchmark, and `--w4a4` / `--w4a8` / `--shared` pick the entry point.
+
+```bash
+# smoke: 8 experts, default DeepGEMM backend
+bash scripts/run_hcu.sh test --deepgemm --experts 8 --capacity 64 --tokens 0 1 8 32 64
+
+# same geometry with the native HIP backend
+bash scripts/run_hcu.sh test --native --experts 8 --capacity 64 --tokens 0 1 8 32 64
+
+# production geometry (EP8, 192 experts = 24 per rank), both 4-bit formats
+bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
+GC_MOE_HCU_MXFP4=1 bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
+GC_MOE_HCU_CODE4=1 bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
+
+# 6 experts per rank (48 total)
+bash scripts/run_hcu.sh test --native --experts 48 --capacity 64 --tokens 8 64
+
+# throughput sweep, 1..64 tokens per rank
+GC_MOE_HCU_CODE4=1 bash scripts/run_hcu.sh bench --native --experts 192 \
+    --capacity 64 --tokens $(seq -s ' ' 1 64) --warmup 5 --iters 20
+
+# DeepGEMM W8A8 phased decode for comparison
+GC_MOE_HCU_DG_MODE=w8a8 MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 \
+  bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
+      --tokens 8 16 32 --warmup 5 --iters 20
+```
+
+`bench` reports the slowest rank's per-step latency; `--routing global` spreads
+top-k ids across all experts like production EP (the default keeps them local so
+the reference stays exact), and `--warmup` / `--iters` control the timing loop.
+
+## Performance
+
+8× BW1100 (gfx938), EP8, `hidden/intermediate = 5120/2304`, `topk = 6`,
+24 experts per rank, capacity 64, single request-order decode step. Latency is
+the slowest rank, median of repeated runs; bandwidth is the per-rank weight
+stream (`430.5 MiB` MXFP4, `405.9 MiB` code4, `810.9 MiB` FP8) divided by the
+step time, against a measured read peak of 1897 GB/s.
+
+| tokens/rank | MXFP4 | **code4** | DeepGEMM W8A8 phased |
+| --- | --- | --- | --- |
+| 8 | 440 µs | **361 µs** | 505 µs |
+| 16 | 447 µs | **373 µs** | 510 µs |
+| 32 | 489 µs | **416 µs** | 520 µs |
+| 64 | 732 µs | **584 µs** | 661 µs |
+
+| tokens/rank | MXFP4 | code4 | FP8 |
+| --- | --- | --- | --- |
+| 8 | 1026 GB/s (54%) | **1179 GB/s (62%)** | 1685 GB/s (89%) |
+| 16 | 1009 GB/s (53%) | **1142 GB/s (60%)** | 1669 GB/s (88%) |
+| 32 | 923 GB/s (49%) | **1023 GB/s (54%)** | 1636 GB/s (86%) |
+| 64 | 617 GB/s (33%) | **728 GB/s (38%)** | 1286 GB/s (68%) |
+
+Reading the numbers:
+
+- **code4 is the fastest engine at every token count** — 12–20% ahead of MXFP4
+  and 12–29% ahead of the FP8 path over 8…64 tokens per rank — because it
+  removes the per-fragment MXFP4 table build from the K loop while carrying
+  5.7% fewer weight bytes.
+- **FP8 reaches the highest bandwidth but loses on bytes**: its per-step stream
+  is 1.9× the 4-bit one, so 86–88% of peak still finishes last in the 8–32 range.
+- **The curve is flat from ~8 to ~32 tokens** because each rank already receives
+  `tokens × topk` routes over its 24 experts (22 of 24 are touched at 8 tokens)
+  and the rows per expert stay inside one 16-row M tile. Below that the step is
+  launch-bound instead: the nine kernel launches cost ~130 µs of host time
+  (graph capture would remove it, but the native path does not support capture
+  yet).
+- Kernel level (rows per expert 2…16): MXFP4 L1 241.5 µs / L2 129.9 µs, code4
+  179.7 µs / 104.5 µs. MXFP4 is issue-bound on the fold, not occupancy- or
+  load-bound: forcing two CTAs/CU on the fold kernel (+0.4%), staging the K32
+  scales in shared memory (+27…125%) and splitting the `vmcnt` drain
+  (+0.9…1.5%) were all measured and rejected.
+- **With few experts the balance flips.** At 6 experts per rank (48 total) the
+  weights are only ~108 MiB, so the step stops being weight-bound: code4 wins
+  below ~9 tokens/rank (152–186 µs), and above that DeepGEMM's phased FP8 kernel
+  takes over (395 µs versus 523 µs at 64 tokens) because it keeps three CTAs per
+  CU while the 4-bit MT2 ladder drops to one.
+
+Full measurement records, per-kernel schedules and the rejected experiments are
+in [docs/hcu/README.md](docs/hcu/README.md).
 
 ## Configuration
 
-| Environment variable | Default | Effect |
+| Variable | Default | Effect |
 | --- | --- | --- |
-| `GC_MOE_USE_LOCAL_VERSION` | `1` | Include a local revision in the wheel version; use `0` for the public version. |
-| `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
-| `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
-| `GC_MOE_HCU_DEEPGEMM` | Unset | Prepend a gfx938 DeepGEMM tree to `PYTHONPATH` in `scripts/run_hcu.sh`. |
-| `GC_MOE_HCU_BACKEND` | `deepgemm` | HCU decode backend: `deepgemm` or `native` (HIP JIT reference). |
-| `GC_MOE_HIPCC` | `hipcc` from `PATH` | Compiler used by the native HCU backend. |
-| `GC_MOE_HCU_ARCH` | `gfx938` | Target architecture for the native HCU HIP kernels. |
-| `GC_MOE_NUM_HCUS` | `8` | Number of HCU ranks launched by `scripts/run_hcu.sh`. |
-| `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 requests two SMs per rank when `2 * intermediate_hidden < hidden`, otherwise one per rank. The default request is capped at one eighth of the visible SMs and floored at the driver’s minimum partition size. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
-| `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |
-| `GC_MOE_BALANCED_WORKQUEUES` | `1` | Request balanced Green workqueues when supported by the driver. |
-| `GC_MOE_NVLINK_BARRIER_TIMEOUT_SECS` | `3600` | Set a positive timeout for SM100 receive counts and K3 peer readiness, in seconds at a nominal 2 GHz SM clock. |
-| `GC_MOE_SM120_TRANSPORT` | `p2p` | SM120 transport. `p2p` uses PyTorch symmetric memory; `nccl` registers the workspace as an NCCL window, keeps P2P for the peers NCCL maps and reaches the others over GIN (NIC). |
-| `GC_MOE_SM120_GIN_PEERS` | `auto` | With `GC_MOE_SM120_TRANSPORT=nccl`: `auto` uses GIN only for peers without a load/store path, `all` uses GIN for every peer, `none` fails if any peer needs GIN. |
+| `GC_MOE_HCU_BACKEND` | `deepgemm` | Decode engine: `deepgemm` or `native` (`hip` is an alias) |
+| `GC_MOE_HCU_DEEPGEMM` | unset | Prepend a gfx938 DeepGEMM tree to `PYTHONPATH` |
+| `GC_MOE_HCU_MXFP4` | unset | Native 4-bit path with the checkpoint's K32 block scale |
+| `GC_MOE_HCU_CODE4` | unset | Native 4-bit path with a per-channel constant table |
+| `GC_MOE_HCU_DG_MODE` | `w4a8` | DeepGEMM operand mode: `w4a8` or `w8a8` |
+| `GC_MOE_HCU_NTILE` | `auto` | Force the native N tile: `auto`, `128` or `64` |
+| `GC_MOE_HCU_MTILE` | `3` | M-tile grouping for the native N128 path (`1` disables MT2/MT3) |
+| `GC_MOE_HCU_SPLIT_K` | `4` | Warps per CTA that split K (`0` disables) |
+| `GC_MOE_HCU_BUF_LOAD` | `1` | MUBUF weight loads; `0` rebuilds with global loads |
+| `GC_MOE_HIPCC` | `hipcc` | Compiler for the native kernels |
+| `GC_MOE_HCU_ARCH` | `gfx938` | Native kernel target architecture |
+| `GC_MOE_NUM_HCUS` | `8` | Ranks launched by `scripts/run_hcu.sh` |
+| `GC_MOE_HCU_PHASE_TIME` | unset | `1` prints per-stage GPU/host time of a native step |
+| `GC_MOE_HCU_IPC_DEBUG` | unset | `1` prints route counts and magnitudes once per step |
 
-## Community
+## Interfaces
 
-Interested in GC MoE? Scan the QR code to join our community chat and discuss
-the project with us.
+Exported from `gc_moe.hcu_gc` and re-exported by `gc_moe`:
 
-<img src="docs/gc_chat.png" width="260" alt="GC MoE community chat QR code">
+| Interface | Purpose |
+| --- | --- |
+| `HCUGCSymmBuffer` | Own BF16 activation staging, top-k routes and the backend workspace |
+| `get_symm_buffer_for_gc_moe_hcu` | Allocate the workspace for a routed precision and EP group |
+| `transform_weights_for_gc_moe_hcu` | Pack routed MXFP4/FP8 weights for the selected engine |
+| `hcu_fp4_fp4_gc_moe` | Run decode with a `routed_precision="fp4_fp4"` workspace |
+| `hcu_fp8_fp4_gc_moe` | Run decode with a `routed_precision="fp8_fp4"` workspace |
+
+Both entry points run the same HCU engine and differ only in the workspace
+precision they validate.
+
+## Other backends
+
+The upstream NVIDIA and Sail PPU implementations are carried unchanged. NVIDIA
+GPUs (SM90, SM100/SM103, SM120) run the Green Context operators
+(`fp8_fp4_gc_moe`, the ECO and NVFP4 variants, the Kimi K3 path) with FP8/FP4 or
+NVFP4 routed experts; Sail ZW-M890P runs W4A4/W4A8 routed decode with an
+optional fused W8A8 shared expert. Their contracts, figures and configuration
+are documented upstream: [docs/README.md](docs/README.md), the per-generation
+notes under [docs/sm100](docs/sm100), [docs/sm90](docs/sm90),
+[docs/sm120](docs/sm120) and [docs/ppu](docs/ppu), plus the interface tables in
+`gc_moe/apis`.
 
 ## License
 
-GC MoE is released under the [MIT License](LICENSE).
+GC MoE is released under the [MIT License](LICENSE). The Hygon HCU
+contributions are registered in [NOTICE](NOTICE).
 
 ## Acknowledgments
 
