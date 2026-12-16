@@ -107,8 +107,18 @@ def workload(rank, ranks, capacity, geometry, *, shared, routing='local'):
         # the full all-to-all.
         ids = (torch.randint(0, num_experts, (capacity, topk),
                              generator=generator)).cuda()
+    elif routing == 'skew':
+        # Skewed EP trace: 80% of routes hit the first four logical experts
+        # (all on rank 0's home slice without replicas), the rest spread
+        # uniformly.  Timing only, like 'global'.
+        hot = min(4, num_experts)
+        choice = torch.rand((capacity, topk), generator=generator)
+        hot_ids = torch.randint(0, hot, (capacity, topk), generator=generator)
+        cold_ids = torch.randint(0, num_experts, (capacity, topk),
+                                 generator=generator)
+        ids = torch.where(choice < 0.8, hot_ids, cold_ids).cuda()
     else:
-        raise ValueError(f"routing must be 'local' or 'global', got {routing!r}")
+        raise ValueError(f"routing must be 'local', 'global' or 'skew', got {routing!r}")
     weights = torch.rand(capacity, topk, generator=generator).cuda()
     weights /= weights.sum(-1, keepdim=True)
 
