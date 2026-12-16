@@ -3,18 +3,20 @@ set -eo pipefail
 
 stage=${1:-}
 if [[ "$stage" != test && "$stage" != bench ]]; then
-    echo 'Usage: bash scripts/run_hcu.sh {test|bench} [--shared] [--w4a4|--w4a8] [--backend deepgemm|native] [ARGS...]' >&2
+    echo 'Usage: bash scripts/run_hcu.sh {test|bench} [--shared] [--w4a4|--w4a8] [--eco] [--backend deepgemm|native] [ARGS...]' >&2
     exit 2
 fi
 shift
 suffix=
 precision=_w4a8
+eco=
 backend=${GC_MOE_HCU_BACKEND:-deepgemm}
 while true; do
     case "${1:-}" in
         --shared) suffix=_se ;;
         --w4a4) precision=_w4a4 ;;
         --w4a8) precision=_w4a8 ;;
+        --eco) eco=1 ;;
         --backend) backend=${2:?set --backend deepgemm or native}; shift 2; continue ;;
         --native) backend=native ;;
         --deepgemm) backend=deepgemm ;;
@@ -22,10 +24,18 @@ while true; do
     esac
     shift
 done
-case "$stage" in
-    test) entry=tests/hcu/test_hcu${precision}_gc_moe${suffix}.py ;;
-    bench) entry=benchmarks/hcu/benchmark_hcu${precision}_gc_moe${suffix}.py ;;
-esac
+if [[ -n "$eco" ]]; then
+    if [[ "$stage" != test ]]; then
+        echo '--eco selects the fused-EPLB accuracy test; no benchmark entry' >&2
+        exit 2
+    fi
+    entry=tests/hcu/test_hcu${precision}_gc_eco_moe.py
+else
+    case "$stage" in
+        test) entry=tests/hcu/test_hcu${precision}_gc_moe${suffix}.py ;;
+        bench) entry=benchmarks/hcu/benchmark_hcu${precision}_gc_moe${suffix}.py ;;
+    esac
+fi
 
 if [[ -f /opt/dtk/env.sh && -z "${DTKROOT:-}" ]]; then
     # DTK's env.sh references optional variables without defaults.
