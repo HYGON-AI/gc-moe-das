@@ -1043,7 +1043,15 @@ __global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
         }
     }
     __syncthreads();
-    if (count <= 0) return;
+    if (count <= 0) {
+        // Empty batch: publish zero counts/offsets so dispatch, the GEMMs and
+        // scatter see an empty route list instead of stale workspace contents.
+        for (int e = tid; e <= e_local; e += blockDim.x) {
+            if (e < e_local) counts[e] = 0;
+            offsets[e] = 0;
+        }
+        return;
+    }
     const int16_t* ids = ids_g;
     const int low = rank * e_local;
     for (int e = tid; e < e_local; e += blockDim.x) hist[e] = 0;
