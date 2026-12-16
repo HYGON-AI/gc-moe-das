@@ -96,23 +96,21 @@ def main(*, routed_precision, shared=False):
             raise ValueError('grouped FP8 routed weights need the native backend')
         packed = _grouped_pack(routed, grouped)
     else:
-        # The u4 pair is also what the accuracy reference consumes.
-        codes1, scales1 = mxfp4_to_u4_pair(routed[0])
-        codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        if routed_packed is routed:
-            pack_codes1, pack_scales1 = codes1, scales1
-            pack_codes2, pack_scales2 = codes2, scales2
-        else:
-            pack_codes1, pack_scales1 = mxfp4_to_u4_pair(routed_packed[0])
-            pack_codes2, pack_scales2 = mxfp4_to_u4_pair(routed_packed[1])
         if code4_enabled():
             packed = pack_hcu_code4_weights(routed_packed[0], routed_packed[1])
         elif mxfp4_enabled():
             packed = pack_hcu_weights_from_mxfp4(routed_packed[0], routed_packed[1])
         else:
+            # The FP8 path requantizes the MXFP4 source to per-channel E4M3;
+            # the other formats pack the nibbles directly, so skip the large
+            # float dequantisation buffers there.
+            pack_codes1, pack_scales1 = mxfp4_to_u4_pair(routed_packed[0])
+            pack_codes2, pack_scales2 = mxfp4_to_u4_pair(routed_packed[1])
             packed = pack_hcu_weights_from_u4((pack_codes1, pack_scales1),
                                               (pack_codes2, pack_scales2),
                                               capacity=args.capacity)
+            del pack_codes1, pack_scales1, pack_codes2, pack_scales2
+    del routed_packed, routed
     workspace = get_symm_buffer_for_gc_moe_hcu(
         group, num_physical, args.capacity, topk, hidden, intermediate,
         num_shared_experts=int(shared), shared_fp8_fp8_ptpc=shared,
