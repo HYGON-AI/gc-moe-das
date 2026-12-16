@@ -280,24 +280,30 @@ def _relative_error(actual, expected):
     return float((actual.float() - expected.float()).norm() / expected_norm)
 
 
-def _eplb_expected_stats(meta, num_logical, topk, rank, local, ids):
-    """Per-physical-slot route counts for this rank, same lookup as the kernel."""
+def _eplb_expected_stats(meta, num_logical, topk, ranks, rank, local,
+                         gathered_ids, tokens):
+    """Per-physical-slot route counts for this rank, same lookup as the kernel.
+
+    Every rank's tokens can land on this rank's slots, so all sources are
+    counted with the (token, slot, source rank) key the kernels use.
+    """
     words = meta.detach().cpu().numpy().astype(np.uint32)
     counts = np.zeros(local, dtype=np.int64)
     low, high = rank * local, (rank + 1) * local
-    flat = ids.reshape(-1).cpu().numpy()
-    for i, value in enumerate(flat):
-        expert = int(value)
-        if expert < 0 or expert >= num_logical:
-            continue
-        token, slot = divmod(i, topk)
-        head = int(words[expert])
-        cnt, base = head >> 16, head & 0xffff
-        idx = base + (token * topk + slot + rank) % cnt
-        word = int(words[num_logical + (idx >> 1)])
-        phy = (word >> ((idx & 1) * 16)) & 0xffff
-        if low <= phy < high:
-            counts[phy - low] += 1
+    for source, ids in enumerate(gathered_ids):
+        flat = ids[:tokens].reshape(-1).cpu().numpy()
+        for i, value in enumerate(flat):
+            expert = int(value)
+            if expert < 0 or expert >= num_logical:
+                continue
+            token, slot = divmod(i, topk)
+            head = int(words[expert])
+            cnt, base = head >> 16, head & 0xffff
+            idx = base + (token * topk + slot + source) % cnt
+            word = int(words[num_logical + (idx >> 1)])
+            phy = (word >> ((idx & 1) * 16)) & 0xffff
+            if low <= phy < high:
+                counts[phy - low] += 1
     return torch.from_numpy(counts).to(torch.int32)
 
 
@@ -375,6 +381,10 @@ def check(args, group, *, routed_precision, shared):
         num_logical_experts=(num_experts if eplb_meta is not None else None))
     decode = ROUTED_OPERATORS[routed_precision]
     stats = torch.zeros(slot_experts, dtype=torch.int32, device='cuda')
+    gathered_ids = None
+    if eplb_meta is not None:
+        gathered_ids = [None] * ranks
+        dist.all_gather_object(gathered_ids, ids.cpu())
     results = []
     try:
         for tokens in args.tokens:
@@ -426,8 +436,8 @@ def check(args, group, *, routed_precision, shared):
                       f'expected={expected[0, :4].tolist()}', flush=True)
             if eplb_meta is not None:
                 expected_stats = (
-                    _eplb_expected_stats(eplb_meta, num_experts, topk, rank,
-                                         slot_experts, ids[:tokens])
+                    _eplb_expected_stats(eplb_meta, num_experts, topk, ranks, rank,
+                                         slot_experts, gathered_ids, tokens)
                     if tokens else torch.zeros(slot_experts, dtype=torch.int32))
             else:
                 local_slots = (ids[:tokens].reshape(-1) - rank * local_experts)
