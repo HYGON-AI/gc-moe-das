@@ -119,7 +119,9 @@ def validate_eplb_meta(meta: torch.Tensor, num_physical: int, num_logical: int,
     slots = words[num_logical:].view(np.uint16)[:num_physical].astype(np.int64)
     if np.any(slots >= num_physical):
         raise ValueError('eplb_meta slot table is out of range')
-    seen = np.zeros(num_logical, dtype=np.int64)
+    # `slots` lists physical slot indices grouped by logical expert; rebuild
+    # the slot -> logical expert placement from it.
+    phy2log = np.full(num_physical, -1, dtype=np.int64)
     cursor = 0
     for e in range(num_logical):
         hc = int(words[e])
@@ -127,10 +129,13 @@ def validate_eplb_meta(meta: torch.Tensor, num_physical: int, num_logical: int,
         if base != cursor or cnt <= 0:
             raise ValueError('eplb_meta copy table is not contiguous')
         cursor += cnt
-        seen[slots[base:base + cnt]] += 1
-    if cursor != num_physical or np.any(seen != 1):
+        group = slots[base:base + cnt]
+        if np.any(phy2log[group] != -1):
+            raise ValueError('eplb_meta lists a physical slot twice')
+        phy2log[group] = e
+    if cursor != num_physical or np.any(phy2log < 0):
         raise ValueError('eplb_meta must reference every physical slot exactly once')
-    return slots
+    return phy2log
 
 
 def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
