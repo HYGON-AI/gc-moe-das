@@ -106,6 +106,33 @@ def validate_eco_meta(meta: torch.Tensor, num_ranks: int, num_physical: int,
     return logical
 
 
+def validate_eplb_meta(meta: torch.Tensor, num_physical: int, num_logical: int,
+                       num_ranks: int) -> np.ndarray:
+    """Check the compact ``[heads[E] | uint16 slots[P]]`` EPLB tensor and
+    return its ``phy2log`` placement as int64[P]."""
+    expected = num_logical + (num_physical + 1) // 2
+    if (not isinstance(meta, torch.Tensor) or meta.dtype != torch.int32
+            or meta.ndim != 1 or not meta.is_contiguous() or meta.numel() != expected):
+        raise ValueError(f'eplb_meta must be a contiguous int32 vector of {expected} words')
+    validate_eco_geometry(num_logical, num_physical, num_ranks)
+    words = meta.detach().cpu().numpy().astype(np.uint32)
+    slots = words[num_logical:].view(np.uint16)[:num_physical].astype(np.int64)
+    if np.any(slots >= num_physical):
+        raise ValueError('eplb_meta slot table is out of range')
+    seen = np.zeros(num_logical, dtype=np.int64)
+    cursor = 0
+    for e in range(num_logical):
+        hc = int(words[e])
+        base, cnt = hc & 0xffff, hc >> 16
+        if base != cursor or cnt <= 0:
+            raise ValueError('eplb_meta copy table is not contiguous')
+        cursor += cnt
+        seen[slots[base:base + cnt]] += 1
+    if cursor != num_physical or np.any(seen != 1):
+        raise ValueError('eplb_meta must reference every physical slot exactly once')
+    return slots
+
+
 def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
                      device: torch.device) -> tuple[list[torch.Tensor], np.ndarray]:
     """Pack `phy2log` `[layers, P]` into compact `int32` `eplb_meta` tensors `[heads[E] | uint16_slots[P]]`
@@ -135,18 +162,23 @@ def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
 
 
 def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
-                        ranks_per_node: int = 4, *, lean_cap: bool = True) -> np.ndarray:
+                        ranks_per_node: int = 4, *, lean_cap: bool = True,
+                        max_copies: int = ECO_META_MAX_COPIES) -> np.ndarray:
     """Deterministic two-phase LPT + co-placement-aware Gale-Ryser + intra-node affinity (`ro`) placement.
 
     When `lean_cap=True` (default), enforces the closed-form register-fast-path (`ECO_LEAN`) bound
     (`<= 32` replicated experts and `<= 4` replica slots/rank whenever `P - E < 4 * R`); when `lean_cap=False`
     or `P - E >= 4 * R`, any resulting replica geometry runs at Lean speed via the Universal CSR-Bitmask path.
+    `max_copies` caps how many physical copies one logical expert may receive.
     """
     w = np.asarray(weights, dtype=np.float64).ravel()
     E = int(w.size)
     R = int(num_ranks)
     P = int(num_physical)
-    if not 1 <= R <= 64 or E == 0 or P < E or P % R or P > E * min(R, ECO_META_MAX_COPIES):
+    if (isinstance(max_copies, bool) or not 1 <= int(max_copies) <= ECO_META_MAX_COPIES):
+        raise ValueError(f'max_copies must be 1..{ECO_META_MAX_COPIES}, got {max_copies!r}')
+    max_copies = int(max_copies)
+    if not 1 <= R <= 64 or E == 0 or P < E or P % R or P > E * min(R, max_copies):
         raise ValueError(f"invalid placement geometry: E={E}, P={P}, R={R}")
     if not np.all(np.isfinite(w)) or np.any(w < 0):
         raise ValueError('expert loads must be finite and nonnegative')
@@ -160,7 +192,7 @@ def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
     # Step 1: Cardinality-bounded greedy waterfill replication (`max w[e] / copies[e]`).
     copies = np.ones(E, dtype=np.int64)
     n_rep = 0
-    max_cp = min(R, ECO_META_MAX_COPIES)
+    max_cp = min(R, max_copies)
     for _ in range(extra):
         elig = (copies < max_cp) & ((copies > 1) | (n_rep < k_max))
         if not np.any(elig):

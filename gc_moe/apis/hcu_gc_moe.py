@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from math import inf
 from operator import index
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
+from ..eco.meta import build_eplb_metas, eco_rebalance_place, validate_eco_geometry
 from ..impls.hcu import mega
 from ..layout.hcu_gc_moe import check_tensor
 from ..runtime.hcu_gc_moe import HCUGCSymmBuffer
@@ -14,6 +16,94 @@ from ..runtime.hcu_gc_moe import HCUGCSymmBuffer
 
 WeightPair = tuple[torch.Tensor, torch.Tensor]
 SharedWeights = tuple[WeightPair, WeightPair]
+# Fused-EPLB is restricted to eight ranks and at most two copies per logical
+# expert while the feature is brought up on gfx938.
+HCU_EPLB_RANKS = 8
+HCU_EPLB_MAX_COPIES = 2
+
+
+def hcu_eplb_plan(weights, num_logical_experts, num_physical_experts,
+                  num_ranks=HCU_EPLB_RANKS, *, max_copies=HCU_EPLB_MAX_COPIES,
+                  ranks_per_node=HCU_EPLB_RANKS, device=None):
+    """Static EPLB placement for the HCU native backend.
+
+    ``weights`` is a per-logical-expert load estimate (for example a window of
+    ``cumulative_local_expert_recv_stats``).  ``num_physical_experts`` counts the
+    slots including replicas.  Returns ``(phy2log, eplb_meta)``: ``phy2log`` is
+    the int64 placement of length ``num_physical_experts`` in rank-major slot
+    order (rank ``r`` owns slots ``r*S .. (r+1)*S``) and ``eplb_meta`` is the
+    contiguous int32 lookup tensor the decode kernels read.  The placement uses
+    :func:`gc_moe.eco.meta.eco_rebalance_place`.
+    """
+    ranks = index(num_ranks)
+    if ranks != HCU_EPLB_RANKS:
+        raise ValueError(f'HCU EPLB supports {HCU_EPLB_RANKS} ranks only, got {ranks}')
+    copies = index(max_copies)
+    if not 1 <= copies <= HCU_EPLB_MAX_COPIES:
+        raise ValueError(f'HCU EPLB allows at most {HCU_EPLB_MAX_COPIES} copies per '
+                         f'logical expert, got {copies}')
+    logical = index(num_logical_experts)
+    physical = index(num_physical_experts)
+    validate_eco_geometry(logical, physical, ranks)
+    loads = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if loads.size != logical:
+        raise ValueError(f'expected {logical} per-expert weights, got {loads.size}')
+    phy2log = eco_rebalance_place(loads, ranks, physical, ranks_per_node,
+                                  max_copies=copies)
+    metas, _ = build_eplb_metas(phy2log[None, :], logical, device)
+    return phy2log, metas[0]
+
+
+def hcu_eplb_shard(group, tensors, phy2log, num_logical_experts):
+    """Gather each rank's physical-slot weights from the logical shards.
+
+    ``tensors`` hold this rank's source shard for logical experts
+    ``[rank*E_lr, (rank+1)*E_lr)`` as returned by the checkpoint loader.  The
+    result holds the ``P // ranks`` slots of this rank in ``phy2log`` order; the
+    exchange uses point-to-point traffic on ``group`` (through the host, since
+    the test group is gloo).
+    """
+    rank, ranks = group.rank(), group.size()
+    placement = [int(v) for v in np.asarray(phy2log).reshape(-1)]
+    logical = index(num_logical_experts)
+    physical = len(placement)
+    if physical == 0 or physical % ranks or logical == 0 or logical % ranks:
+        raise ValueError('placement and logical expert count must divide the ranks')
+    slots_per_rank = physical // ranks
+    per_rank = logical // ranks
+    if any(not 0 <= e < logical for e in placement):
+        raise ValueError('placement contains an out-of-range logical expert')
+    my_slots = placement[rank * slots_per_rank:(rank + 1) * slots_per_rank]
+    results = []
+    for tensor in tensors:
+        if tensor.ndim < 1 or tensor.shape[0] != per_rank:
+            raise ValueError(f'each tensor must hold {per_rank} logical experts, '
+                             f'got shape {tuple(tensor.shape)}')
+        flat = tensor.detach().to('cpu', copy=True).reshape(per_rank, -1)
+        out = torch.empty((slots_per_rank, flat.shape[1]), dtype=flat.dtype)
+        for j, e in enumerate(my_slots):
+            if e // per_rank == rank:
+                out[j] = flat[e - rank * per_rank]
+        pending = []
+        for peer in range(ranks):
+            if peer == rank:
+                continue
+            mine = [j for j, e in enumerate(my_slots) if e // per_rank == peer]
+            theirs = [e for e in placement[peer * slots_per_rank:(peer + 1) * slots_per_rank]
+                      if e // per_rank == rank]
+            if theirs:
+                send = torch.stack([flat[e - rank * per_rank] for e in theirs]).contiguous()
+                pending.append((dist.isend(send, dst=peer, group=group), send, None))
+            if mine:
+                recv = torch.empty((len(mine), flat.shape[1]), dtype=flat.dtype)
+                pending.append((dist.irecv(recv, src=peer, group=group), recv, mine))
+        for request, buf, mine in pending:
+            request.wait()
+            if mine is not None:
+                for row, j in enumerate(mine):
+                    out[j] = buf[row]
+        results.append(out.reshape((slots_per_rank,) + tuple(tensor.shape[1:])).to(tensor.device))
+    return tuple(results)
 
 
 @dataclass(frozen=True)
@@ -191,15 +281,40 @@ def _update_stats(sym_buffer, tokens, stats):
     gathered = [None] * sym_buffer.group.size()
     dist.all_gather_object(gathered, payload, group=sym_buffer.group)
     local = sym_buffer.layout.local_experts
+    if sym_buffer.eplb_meta is None:
+        low = sym_buffer.rank_idx * local
+        high = low + local
+        counts = torch.zeros(local, dtype=torch.int64)
+        for rank_tokens, ids in gathered:
+            flat = ids[:rank_tokens].reshape(-1)
+            valid = (flat >= low) & (flat < high)
+            if bool(valid.any()):
+                counts += torch.bincount((flat[valid] - low).long(), minlength=local)
+        stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+        return
+    # Fused EPLB: a route belongs to the physical slot the kernels pick, using
+    # the same (token, slot, source rank) key as route_build and combine.
+    meta = sym_buffer.eplb_meta.detach().cpu().numpy().astype(np.uint32)
+    logical = int(sym_buffer.num_logical_experts)
+    topk = sym_buffer.num_topk
     low = sym_buffer.rank_idx * local
     high = low + local
-    counts = torch.zeros(local, dtype=torch.int64)
-    for rank_tokens, ids in gathered:
-        flat = ids[:rank_tokens].reshape(-1)
-        valid = (flat >= low) & (flat < high)
-        if bool(valid.any()):
-            counts += torch.bincount((flat[valid] - low).long(), minlength=local)
-    stats.add_(counts.to(device=stats.device, dtype=stats.dtype))
+    counts = np.zeros(local, dtype=np.int64)
+    for source, (rank_tokens, ids) in enumerate(gathered):
+        for i, value in enumerate(ids[:rank_tokens].reshape(-1).numpy()):
+            expert = int(value)
+            if expert < 0 or expert >= logical:
+                continue
+            token, slot = divmod(i, topk)
+            head = int(meta[expert])
+            cnt = head >> 16
+            base = head & 0xffff
+            idx = base + (token * topk + slot + source) % cnt
+            word = int(meta[logical + (idx >> 1)])
+            phy = (word >> ((idx & 1) * 16)) & 0xffff
+            if low <= phy < high:
+                counts[phy - low] += 1
+    stats.add_(torch.from_numpy(counts).to(device=stats.device, dtype=stats.dtype))
 
 
 def _launch(config, y, sym_buffer, stats):

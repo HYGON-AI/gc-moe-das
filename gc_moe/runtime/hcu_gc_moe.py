@@ -11,11 +11,14 @@ The backend is selected with ``GC_MOE_HCU_BACKEND`` before weights are packed
 and before the workspace is created.
 """
 
+from operator import index
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
+from ..eco.meta import validate_eplb_meta
 from ..impls.hcu import mega
 from ..impls.hcu.backend import selected_backend
 from ..impls.hcu.hip import loader as hip_loader
@@ -32,7 +35,8 @@ class HCUGCSymmBuffer:
     def __init__(self, group, num_experts, num_max_tokens_per_rank, num_topk,
                  hidden, intermediate_hidden, activation='swiglu', num_shared_experts=0,
                  *, cache_dir=None, graph_safe=False, routed_precision=None,
-                 shared_fp8_fp8_ptpc=None, routed_fp8=None, shared_fp8=None):
+                 shared_fp8_fp8_ptpc=None, routed_fp8=None, shared_fp8=None,
+                 eplb_meta=None, num_logical_experts=None):
         if routed_precision is None:
             routed_precision = 'fp8_fp4' if routed_fp8 else 'fp4_fp4'
         elif routed_fp8 is not None and (routed_precision == 'fp8_fp4') != routed_fp8:
@@ -69,6 +73,22 @@ class HCUGCSymmBuffer:
         self.graph_safe = bool(graph_safe)
         self.backend = selected_backend()
         self._device = torch.device('cuda', torch.cuda.current_device())
+        self.eplb_meta = None
+        self.num_logical_experts = num_experts
+        self.phy2log = None
+        if eplb_meta is not None or num_logical_experts is not None:
+            if eplb_meta is None or num_logical_experts is None:
+                raise ValueError('eplb_meta and num_logical_experts must be given together')
+            if self.backend != 'native':
+                raise ValueError('fused EPLB needs the native HCU backend')
+            if ranks != 8:
+                raise ValueError('fused EPLB supports 8 ranks only')
+            logical = index(num_logical_experts)
+            if isinstance(logical, bool) or logical <= 0:
+                raise ValueError('num_logical_experts must be positive')
+            self.phy2log = validate_eplb_meta(eplb_meta, num_experts, logical, ranks)
+            self.eplb_meta = eplb_meta.to(device=self._device).contiguous()
+            self.num_logical_experts = logical
         self.layout = HCUBufferLayout(ranks, num_experts, capacity, num_topk,
                                       hidden, intermediate_hidden)
         self._cache_dir = Path(cache_dir or Path.home() / '.cache/gc_moe/hcu').expanduser().resolve()
@@ -182,6 +202,7 @@ class HCUGCSymmBuffer:
         self._native_act_q = None
         self._native_act_scale = None
         self._native_down = None
+        self.eplb_meta = None
         state, self._ipc_state = self._ipc_state, None
         if state is not None:
             from ..impls.hcu.hip import ipc

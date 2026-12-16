@@ -7,11 +7,14 @@ import os
 from pathlib import Path
 from typing import Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from gc_moe import (
     get_symm_buffer_for_gc_moe_hcu,
+    hcu_eplb_plan,
+    hcu_eplb_shard,
     hcu_fp4_fp4_gc_moe,
     hcu_fp8_fp4_gc_moe,
     transform_weights_for_gc_moe_hcu,
@@ -277,6 +280,27 @@ def _relative_error(actual, expected):
     return float((actual.float() - expected.float()).norm() / expected_norm)
 
 
+def _eplb_expected_stats(meta, num_logical, topk, rank, local, ids):
+    """Per-physical-slot route counts for this rank, same lookup as the kernel."""
+    words = meta.detach().cpu().numpy().astype(np.uint32)
+    counts = np.zeros(local, dtype=np.int64)
+    low, high = rank * local, (rank + 1) * local
+    flat = ids.reshape(-1).cpu().numpy()
+    for i, value in enumerate(flat):
+        expert = int(value)
+        if expert < 0 or expert >= num_logical:
+            continue
+        token, slot = divmod(i, topk)
+        head = int(words[expert])
+        cnt, base = head >> 16, head & 0xffff
+        idx = base + (token * topk + slot + rank) % cnt
+        word = int(words[num_logical + (idx >> 1)])
+        phy = (word >> ((idx & 1) * 16)) & 0xffff
+        if low <= phy < high:
+            counts[phy - low] += 1
+    return torch.from_numpy(counts).to(torch.int32)
+
+
 def check(args, group, *, routed_precision, shared):
     rank, ranks = group.rank(), group.size()
     hidden, intermediate, num_experts, topk = MODEL_PRESETS[args.model]
@@ -290,6 +314,27 @@ def check(args, group, *, routed_precision, shared):
         rank, ranks, args.capacity, geometry, shared=shared)
 
     grouped = getattr(args, 'routed_fp8_group', None)
+    eplb_extra = int(getattr(args, 'eplb_extra', 0) or 0)
+    eplb_meta = None
+    phy2log = None
+    if eplb_extra:
+        if ranks != 8:
+            raise ValueError('fused EPLB supports 8 ranks only')
+        if grouped:
+            raise ValueError('fused EPLB does not support grouped FP8 weights')
+        if eplb_extra % 8 or num_experts % 8:
+            raise ValueError('EPLB needs logical experts and replicas in multiples of 8')
+        num_physical = num_experts + eplb_extra
+        loads = np.ones(num_experts, dtype=np.float64)
+        loads[::4] = 2.0      # deterministic hot set
+        phy2log, eplb_meta = hcu_eplb_plan(loads, num_experts, num_physical, ranks)
+        sharded = hcu_eplb_shard(group, (*routed[0], *routed[1]), phy2log, num_experts)
+        routed_packed = ((sharded[0], sharded[1]), (sharded[2], sharded[3]))
+        slot_experts = num_physical // ranks
+    else:
+        num_physical = num_experts
+        routed_packed = routed
+        slot_experts = local_experts
     if grouped:
         if grouped != 128:
             raise ValueError('grouped FP8 routed weights support K128 only')
@@ -301,27 +346,35 @@ def check(args, group, *, routed_precision, shared):
         # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        if code4_enabled():
-            packed = pack_hcu_code4_weights(routed[0], routed[1])
-        elif mxfp4_enabled():
-            packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
+        if routed_packed is routed:
+            pack_codes1, pack_scales1 = codes1, scales1
+            pack_codes2, pack_scales2 = codes2, scales2
         else:
-            packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                              (codes2, scales2),
+            pack_codes1, pack_scales1 = mxfp4_to_u4_pair(routed_packed[0])
+            pack_codes2, pack_scales2 = mxfp4_to_u4_pair(routed_packed[1])
+        if code4_enabled():
+            packed = pack_hcu_code4_weights(routed_packed[0], routed_packed[1])
+        elif mxfp4_enabled():
+            packed = pack_hcu_weights_from_mxfp4(routed_packed[0], routed_packed[1])
+        else:
+            packed = pack_hcu_weights_from_u4((pack_codes1, pack_scales1),
+                                              (pack_codes2, pack_scales2),
                                               capacity=args.capacity)
-    if (local_experts == 1 and not grouped and not mxfp4_enabled()
-            and not code4_enabled()):
+    if (local_experts == 1 and not grouped and not eplb_extra
+            and not mxfp4_enabled() and not code4_enabled()):
         # Exercise the public transform on the cheap smoke geometry.
         public = transform_weights_for_gc_moe_hcu(*routed)
         if not all(torch.equal(a, b) for left, right in zip(public, packed)
                    for a, b in zip(left, right)):
             raise RuntimeError('public HCU weight transform differs from the packed reference')
     workspace = get_symm_buffer_for_gc_moe_hcu(
-        group, num_experts, args.capacity, topk, hidden, intermediate,
+        group, num_physical, args.capacity, topk, hidden, intermediate,
         num_shared_experts=int(shared), shared_fp8_fp8_ptpc=shared,
-        routed_precision=routed_precision)
+        routed_precision=routed_precision,
+        eplb_meta=eplb_meta,
+        num_logical_experts=(num_experts if eplb_meta is not None else None))
     decode = ROUTED_OPERATORS[routed_precision]
-    stats = torch.zeros(local_experts, dtype=torch.int32, device='cuda')
+    stats = torch.zeros(slot_experts, dtype=torch.int32, device='cuda')
     results = []
     try:
         for tokens in args.tokens:
@@ -371,10 +424,16 @@ def check(args, group, *, routed_precision, shared):
             if args.debug and tokens:
                 print(f'rank={rank} actual={actual[0, :4].tolist()} '
                       f'expected={expected[0, :4].tolist()}', flush=True)
-            local_slots = (ids[:tokens].reshape(-1) - rank * local_experts)
-            expected_stats = (torch.bincount(
-                local_slots.cpu(), minlength=local_experts) if tokens else torch.zeros(
-                local_experts, dtype=torch.int64)).to(torch.int32)
+            if eplb_meta is not None:
+                expected_stats = (
+                    _eplb_expected_stats(eplb_meta, num_experts, topk, rank,
+                                         slot_experts, ids[:tokens])
+                    if tokens else torch.zeros(slot_experts, dtype=torch.int32))
+            else:
+                local_slots = (ids[:tokens].reshape(-1) - rank * local_experts)
+                expected_stats = (torch.bincount(
+                    local_slots.cpu(), minlength=local_experts) if tokens else
+                    torch.zeros(local_experts, dtype=torch.int64)).to(torch.int32)
             guard = (bool(torch.isnan(storage[:offset]).all())
                      and bool(torch.isnan(storage[offset + actual.numel():]).all()))
             checks = torch.tensor([
@@ -429,6 +488,9 @@ def main(*, routed_precision, shared=False):
     parser.add_argument('--routed-fp8-group', type=int, default=None,
                         help='requantize routed experts to FP8 with this K group '
                              '(native backend only)')
+    parser.add_argument('--eplb-extra', type=int, default=0,
+                        help='enable fused EPLB with this many extra physical slots '
+                             '(multiple of 8, 8 ranks, native backend)')
     parser.add_argument('--capacity', type=int, default=64)
     parser.add_argument('--tokens', type=int, nargs='+', default=DEFAULT_TOKENS)
     parser.add_argument('--clamp', type=float, default=10.0)

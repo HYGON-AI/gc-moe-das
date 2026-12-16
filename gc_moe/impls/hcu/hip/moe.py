@@ -505,6 +505,10 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     tokens = y.size(0)
     device = sym_buffer.device
     lib = sym_buffer._native_lib
+    # Fused EPLB: the logical->physical lookup table, null when disabled.
+    eplb = getattr(sym_buffer, 'eplb_meta', None)
+    eplb_ptr = _pt(eplb) if eplb is not None else ctypes.c_void_p(0)
+    num_logical = int(sym_buffer.num_logical_experts) if eplb is not None else 0
     stream = _stream(device)
     max_routes = sym_buffer._native_route_src.numel()
 
@@ -546,7 +550,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         rank, local_experts, ranks, tokens, topk,
         _pt(state.peer_ids),
         _pt(state.peer_flags),
-        tokens * topk, state.epoch, stream), 'route build')
+        tokens * topk, state.epoch, eplb_ptr, num_logical, stream),
+        'route build')
 
     _phase('dispatch')
     _check(lib, lib.hcu_dispatch_rows_fp8(
@@ -601,7 +606,8 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             _pt(state.ids_all),
             _pt(sym_buffer.topk_weights),
             _pt(y),
-            tokens, topk, hidden, ranks, local_experts, capacity, stream),
+            tokens, topk, hidden, ranks, local_experts, capacity,
+            eplb_ptr, num_logical, rank, stream),
             'combine')
     if stats is not None:
         stats.add_(counts.to(dtype=stats.dtype))

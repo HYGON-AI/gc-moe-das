@@ -61,6 +61,8 @@ _BACKENDS = {
         'hcu_fp8_fp4_gc_moe',
         'get_symm_buffer_for_gc_moe_hcu',
         'transform_weights_for_gc_moe_hcu',
+        'hcu_eplb_plan',
+        'hcu_eplb_shard',
     ),
 }
 _EXPORTS = {name: backend for backend, names in _BACKENDS.items() for name in names}
