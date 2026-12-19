@@ -94,6 +94,108 @@ void hcu_fp8_gemm_n64_kernel(
         const unsigned char* xp =
             MXFP4 ? xlane + (int64_t)(kbase0 >> 1) * n64 * 128 : nullptr;
 #endif
+#if HCU_BUF_LOAD
+        if constexpr (MXFP4) {
+            // Software-pipelined MXFP4 K loop (same shape as gemm_n128.cuh):
+            // next-iteration loads overlap the current fold/MMA step and the
+            // four folds are interleaved with the MMAs they feed.
+            static_assert(KPAR == 2, "4-bit weights need KPAR == 2");
+            uint4 raw[2][2];
+            uint2 exb[2];
+            uint2 ab[2][KPAR];
+            auto load_stage = [&](auto tag, int kg) {
+                constexpr int B = decltype(tag)::value;
+                const int kb = kbase0 + kg * kstep;
+#pragma unroll
+                for (int j = 0; j < KPAR; ++j) {
+                    int row = row0 + frag_row;
+                    if (row >= end) row = end - 1;
+                    const int kt = kb + j;
+                    const uint32_t aoff = (uint32_t)(
+                        (int64_t)row * K + kt * 32 + frag_col);
+                    hcu_buf_load8(ab[B][j], res_a, aoff);
+                }
+                const uint32_t ktp = (uint32_t)(kb >> 1);
+                const uint32_t boff = (uint32_t)((g << 1) * ktpairs * 1024) +
+                                      ktp * 1024 + (uint32_t)lane * 16;
+                const uint32_t bstride = (uint32_t)(ktpairs * 1024);
+                hcu_buf_load16(raw[B][0], res_b, boff);
+                hcu_buf_load16(raw[B][1], res_b, boff + bstride);
+                const uint32_t xoff =
+                    (uint32_t)(g * 128) + (uint32_t)(lane & 15) * 8 +
+                    ktp * (uint32_t)(n64 * 128);
+                hcu_buf_load8(exb[B], res_c, xoff);
+            };
+            auto fold = [&](auto tag, int j, int s) -> uint4 {
+                constexpr int B = decltype(tag)::value;
+                const uint4 w4 = raw[B][s];
+                const uint2 w2 = (j == 0) ? make_uint2(w4.x, w4.y)
+                                          : make_uint2(w4.z, w4.w);
+                const unsigned word = (j == 0) ? exb[B].x : exb[B].y;
+                return hcu_fp4x16_to_fp8x16(w2, word >> (16 * s));
+            };
+            auto mma_tiles = [&](auto tag, int j, int s, const uint4& bv) {
+                constexpr int B = decltype(tag)::value;
+                DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3,
+                           row_major> af;
+                *reinterpret_cast<uint2*>(af.x) = ab[B][j];
+                const uint2 bf[2] = {make_uint2(bv.x, bv.y),
+                                     make_uint2(bv.z, bv.w)};
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    DUFragment<matrix_b, 16, 16, 32,
+                               typename hcu_b_fragment<true>::type,
+                               col_major> bfr;
+                    *reinterpret_cast<uint2*>(bfr.x) = bf[t];
+                    const int tile = s * 2 + t;
+                    const auto old = acc[j][tile];
+                    du_mma_sync(acc[j][tile], af, bfr, old);
+                }
+            };
+            auto compute = [&](auto tag) {
+                uint4 bprev = fold(tag, 0, 0);
+                int pj = 0;
+                int ps = 0;
+#pragma unroll
+                for (int k = 1; k < KPAR * 2; ++k) {
+                    const int j = k >> 1;
+                    const int s = k & 1;
+                    const uint4 bnext = fold(tag, j, s);
+                    mma_tiles(tag, pj, ps, bprev);
+                    bprev = bnext;
+                    pj = j;
+                    ps = s;
+                }
+                mma_tiles(tag, pj, ps, bprev);
+            };
+            // Drain the current stage first, then issue the next stage so its
+            // loads overlap the whole current fold/MMA step.  A full vmcnt(0)
+            // is used because partial counts assume in-order completion.
+            auto step_pf = [&](int kg, auto cur_tag, auto nxt_tag) {
+                constexpr int CUR = decltype(cur_tag)::value;
+                hcu_buf_wait_all();
+                load_stage(nxt_tag, kg + 1);
+                compute(cur_tag);
+            };
+            load_stage(hcu_buf_idx<0>{}, 0);
+            int kg = 0;
+            for (; kg + 2 < kiters; kg += 2) {
+                step_pf(kg, hcu_buf_idx<0>{}, hcu_buf_idx<1>{});
+                step_pf(kg + 1, hcu_buf_idx<1>{}, hcu_buf_idx<0>{});
+            }
+            if (kg + 1 < kiters) {
+                hcu_buf_wait_all();
+                load_stage(hcu_buf_idx<1>{}, kg + 1);
+                compute(hcu_buf_idx<0>{});
+                hcu_buf_wait_all();
+                compute(hcu_buf_idx<1>{});
+            } else if (kg < kiters) {
+                hcu_buf_wait_all();
+                compute(hcu_buf_idx<0>{});
+            }
+        } else
+#endif
+        {
         for (int kg = 0; kg < kiters; ++kg, kbase += kstep) {
             uint4 b[KPAR][2];
             uint2 a[KPAR];
@@ -239,6 +341,7 @@ void hcu_fp8_gemm_n64_kernel(
             w1p += (kstep >> 1) * 1024;
             if constexpr (MXFP4) xp += (kstep >> 1) * 2 * N;
 #endif
+        }
         }
 
 #pragma unroll
