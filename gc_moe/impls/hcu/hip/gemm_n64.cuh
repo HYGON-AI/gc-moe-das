@@ -81,7 +81,12 @@ void hcu_fp8_gemm_n64_kernel(
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #endif
         const int row0 = start + (m0 << 4);
-        DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][4]{};
+#if HCU_BUF_LOAD
+        constexpr int NACC = MXFP4 ? 1 : KPAR;
+#else
+        constexpr int NACC = KPAR;
+#endif
+        DUFragment<accumulator, 16, 16, 32, float> acc[NACC][4]{};
 
         int kbase = kbase0;
 #if !HCU_BUF_LOAD
@@ -148,8 +153,8 @@ void hcu_fp8_gemm_n64_kernel(
                                col_major> bfr;
                     *reinterpret_cast<uint2*>(bfr.x) = bf[t];
                     const int tile = s * 2 + t;
-                    const auto old = acc[j][tile];
-                    du_mma_sync(acc[j][tile], af, bfr, old);
+                    const auto old = acc[0][tile];
+                    du_mma_sync(acc[0][tile], af, bfr, old);
                 }
             };
             auto compute = [&](auto tag) {
@@ -168,30 +173,18 @@ void hcu_fp8_gemm_n64_kernel(
                 }
                 mma_tiles(tag, pj, ps, bprev);
             };
-            // Drain the current stage first, then issue the next stage so its
-            // loads overlap the whole current fold/MMA step.  A full vmcnt(0)
-            // is used because partial counts assume in-order completion.
-            auto step_pf = [&](int kg, auto cur_tag, auto nxt_tag) {
-                constexpr int CUR = decltype(cur_tag)::value;
-                hcu_buf_wait_all();
-                load_stage(nxt_tag, kg + 1);
-                compute(cur_tag);
-            };
+            // Same single-loop shape as gemm_n128.cuh: predicated odd tail in
+            // the loop body avoids accumulator-copy merge blocks.
             load_stage(hcu_buf_idx<0>{}, 0);
-            int kg = 0;
-            for (; kg + 2 < kiters; kg += 2) {
-                step_pf(kg, hcu_buf_idx<0>{}, hcu_buf_idx<1>{});
-                step_pf(kg + 1, hcu_buf_idx<1>{}, hcu_buf_idx<0>{});
-            }
-            if (kg + 1 < kiters) {
+            for (int kg = 0; kg < kiters; kg += 2) {
                 hcu_buf_wait_all();
-                load_stage(hcu_buf_idx<1>{}, kg + 1);
+                if (kg + 1 < kiters) load_stage(hcu_buf_idx<1>{}, kg + 1);
                 compute(hcu_buf_idx<0>{});
-                hcu_buf_wait_all();
-                compute(hcu_buf_idx<1>{});
-            } else if (kg < kiters) {
-                hcu_buf_wait_all();
-                compute(hcu_buf_idx<0>{});
+                if (kg + 1 < kiters) {
+                    hcu_buf_wait_all();
+                    if (kg + 2 < kiters) load_stage(hcu_buf_idx<0>{}, kg + 2);
+                    compute(hcu_buf_idx<1>{});
+                }
             }
         } else
 #endif
@@ -345,7 +338,7 @@ void hcu_fp8_gemm_n64_kernel(
         }
 
 #pragma unroll
-        for (int j = 1; j < KPAR; ++j) {
+        for (int j = 1; j < NACC; ++j) {
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
 #pragma unroll

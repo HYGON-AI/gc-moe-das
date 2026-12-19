@@ -42,7 +42,16 @@ __device__ __forceinline__ void hcu_n128_group(
         if constexpr (MXFP4) return hcu_chan_scale(w_chan + idx);
         else return w_scale[idx];
     };
-    DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][MTMAX][8]{};
+    // The pipelined MXFP4 schedule interleaves folds with MMAs, so two
+    // consecutive updates of the same accumulator tile are ~80 instructions
+    // apart: both K32 halves of a pair can accumulate into one set, which
+    // frees the whole second accumulator array (32 VGPR, or 64 at MT2).
+#if HCU_BUF_LOAD
+    constexpr int NACC = MXFP4 ? 1 : KPAR;
+#else
+    constexpr int NACC = KPAR;
+#endif
+    DUFragment<accumulator, 16, 16, 32, float> acc[NACC][MTMAX][8]{};
     // K64-pair bases and their per-iteration deltas.  The loop advances the
     // pair index by one, so neither weight nor exponent address needs a
     // multiply inside it.
@@ -144,8 +153,8 @@ __device__ __forceinline__ void hcu_n128_group(
                                    col_major> bfr;
                         *reinterpret_cast<uint2*>(bfr.x) = bf[t];
                         const int tile = s * 2 + t;
-                        const auto old = acc[j][m][tile];
-                        du_mma_sync(acc[j][m][tile], af, bfr, old);
+                        const auto old = acc[0][m][tile];
+                        du_mma_sync(acc[0][m][tile], af, bfr, old);
                     }
                 }
             }
@@ -166,32 +175,20 @@ __device__ __forceinline__ void hcu_n128_group(
             }
             mma_tiles(tag, pj, ps, bprev);
         };
-        auto step_pf = [&](int it, auto cur_tag, auto nxt_tag) {
-            constexpr int CUR = decltype(cur_tag)::value;
-            // Drain the current stage first, then issue the next stage so its
-            // loads overlap the whole current fold/MMA step.  A full vmcnt(0)
-            // is used because partial counts assume in-order completion.
-            hcu_buf_wait_all();
-            load_stage(nxt_tag, it + 1);
-            compute(cur_tag);
-        };
+        // One loop with the odd tail predicated inside: separate tail blocks
+        // made the register allocator copy the accumulators into fresh
+        // registers at the merge, which pushed the kernel's VGPR peak well
+        // above what the loop itself needs.
         load_stage(hcu_buf_idx<0>{}, 0);
-        int it = 0;
-        for (; it + 2 < niter; it += 2) {
-            step_pf(it, hcu_buf_idx<0>{}, hcu_buf_idx<1>{});
-            step_pf(it + 1, hcu_buf_idx<1>{}, hcu_buf_idx<0>{});
-        }
-        // Tail: the remaining one or two iterations do not prefetch, so their
-        // loads drain with a full vmcnt(0).
-        if (it + 1 < niter) {
+        for (int it = 0; it < niter; it += 2) {
             hcu_buf_wait_all();
-            load_stage(hcu_buf_idx<1>{}, it + 1);
+            if (it + 1 < niter) load_stage(hcu_buf_idx<1>{}, it + 1);
             compute(hcu_buf_idx<0>{});
-            hcu_buf_wait_all();
-            compute(hcu_buf_idx<1>{});
-        } else if (it < niter) {
-            hcu_buf_wait_all();
-            compute(hcu_buf_idx<0>{});
+            if (it + 1 < niter) {
+                hcu_buf_wait_all();
+                if (it + 2 < niter) load_stage(hcu_buf_idx<0>{}, it + 2);
+                compute(hcu_buf_idx<1>{});
+            }
         }
     } else
 #endif
@@ -389,7 +386,7 @@ __device__ __forceinline__ void hcu_n128_group(
     }
 
 #pragma unroll
-    for (int j = 1; j < KPAR; ++j) {
+    for (int j = 1; j < NACC; ++j) {
 #pragma unroll
         for (int m = 0; m < MTMAX; ++m) {
 #pragma unroll
