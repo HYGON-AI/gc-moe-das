@@ -51,7 +51,7 @@ def _pt(tensor):
 def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
                           offsets, use_lds=False, use_grouped_lds=False,
                           sk_warps=0, hot_rows=False, dense_rows=False,
-                          scatter=None):
+                          scatter=None, routes=None):
     lib = sym_buffer._native_lib
     stream = _stream(sym_buffer.device)
     device = sym_buffer.device
@@ -175,7 +175,27 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         sfx = '_mxfp4' if mxfp4 else '_code4'
         mx_n128 = (ntile_env != '64' and (hidden % 128) == 0
                    and (intermediate % 64) == 0 and (hidden & 31) == 0)
-        if mx_n128 and dense_rows and mtile != '1':
+        if mxfp4 and routes is not None:
+            # The pipelined MXFP4 kernels move the crossover down: MT2 wins
+            # from 8 routed rows per expert on L1 and 9 on L2 (kernel-level
+            # sweep, slowest rank).  A single-M kernel reloads and re-converts
+            # the whole weight stream for every M tile, so once experts cross
+            # 16 rows MT2 pays; below the crossover N64 (L1) and N128 (L2)
+            # are the best single-M schedules.
+            mt2_ok = mx_n128 and mtile != '1'
+            if mt2_ok and routes >= local_experts * 8:
+                l1_gemm = getattr(lib, 'hcu_gemm_l1_n128_mt2' + sfx)
+            elif mx_n128 and routes >= local_experts * 7:
+                l1_gemm = getattr(lib, 'hcu_gemm_l1_n128' + sfx)
+            else:
+                l1_gemm = getattr(lib, 'hcu_gemm_l1_n64' + sfx)
+            if mt2_ok and routes >= local_experts * 9:
+                l2_gemm = getattr(lib, 'hcu_gemm_l2_n128_mt2' + sfx)
+            elif mx_n128:
+                l2_gemm = getattr(lib, 'hcu_gemm_l2_n128' + sfx)
+            else:
+                l2_gemm = getattr(lib, 'hcu_gemm_l2_n64' + sfx)
+        elif mx_n128 and dense_rows and mtile != '1':
             l1_gemm = getattr(lib, 'hcu_gemm_l1_n128_mt2' + sfx)
             l2_gemm = getattr(lib, 'hcu_gemm_l2_n128_mt2' + sfx)
         elif mx_n128 and hot_rows:
@@ -282,7 +302,8 @@ def _run_experts(sym_buffer, l1_weights, l2_weights, activation_clamp,
     rows_per_expert = rows_total // max(sym_buffer.layout.local_experts, 1)
     return _run_experts_from_fp8(
         sym_buffer, l1_weights, l2_weights, activation_clamp, offsets,
-        hot_rows=rows_per_expert >= 12, dense_rows=rows_per_expert >= 20)
+        hot_rows=rows_per_expert >= 12, dense_rows=rows_per_expert >= 20,
+        routes=rows_total)
 
 
 def _decode_gpu_comm(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
@@ -570,6 +591,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         sk_warps=(0 if os.environ.get('GC_MOE_HCU_SPLIT_K') == '0' else 4),
         hot_rows=(routes >= local_experts * 12),
         dense_rows=(routes >= local_experts * 20),
+        routes=routes,
         scatter=(
             _pt(state.peer_contrib),
             _pt(sym_buffer._native_route_src),

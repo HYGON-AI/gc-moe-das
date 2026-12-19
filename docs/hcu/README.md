@@ -257,11 +257,14 @@ epilogue.  The per-channel-4-bit format keeps fp32 there: its scale is `amax / k
 chosen to minimise the requantisation error, i.e. a general float, and rounding
 it to bf16 or an exponent byte would undo that choice.
 
-A full sweep of the three schedules at every routed row count confirms the
-ladder above is already the best one for this format: L1 N64 below twelve rows
-(252.8 vs 255.7 us at eight), N128 from twelve (260.0 vs 277.7 at twelve), MT2
-from twenty (335.9 vs 512.2 at twenty), and L2 N128 throughout (134.9 vs 157.4
-at two).  So the remaining gap is inside the fold, not in the schedule.
+With the software-pipelined MXFP4 kernels the schedule sweep moves (slowest
+rank, dsv4.1-flash-192 with 24 local experts, tokens 20/28/32/36/48/64):
+L1 N64 below ~7 routed rows per expert (225.8 vs 227.1 us at 20 tokens), N128
+in the 7..8 band (229.2 vs 232.2 at 28), MT2 from 8 rows (239.2 vs 245.0 at
+32, 250.4 vs 280.5 at 48, 273.2 vs 369.9 at 64); L2 N128 below 9 rows
+(132.9 vs 137.2 at 32), MT2 from 9 (136.8 vs 141.0 at 36, 145.7 vs 154.5 at
+48, 166.1 vs 206.4 at 64).  So the remaining gap is inside the fold, not in
+the schedule.
 
 ## Why the fold cannot be made cheaper
 
@@ -429,11 +432,15 @@ CTAs, 65536 registers per CU):
 
 | schedule | VGPR | CTAs/CU |
 | --- | --- | --- |
-| N128 single-M L1 (MXFP4) | 130 | 1 |
-| N128 single-M L2 (MXFP4) | 122 | **2** |
-| N128 MT2 L1/L2 (MXFP4) | 193 / 188 | 1 |
-| N64 L1/L2 (MXFP4) | 81 / 80 | **3** |
+| N128 single-M L1 (MXFP4) | 124 | **2** |
+| N128 single-M L2 (MXFP4) | 115 | **2** |
+| N128 MT2 L1/L2 (MXFP4) | 162 / 156 | 1 |
+| N64 L1/L2 (MXFP4) | 81 / 78 | **3** |
 | N128 single-M L1/L2 (code4) | 146 / 143 | 1 |
+
+(The MXFP4 rows are after the software-pipelined rewrite and merged
+accumulators below; the A/B table underneath was measured on the earlier
+single-buffer kernel.)
 
 The L1 single-M kernel is two registers above the two-CTA limit, so the occupancy
 target was made a template parameter and set to two for the single-M
@@ -451,6 +458,25 @@ So doubling the resident CTAs of the K32 fold kernel changes nothing measurable
 also why moving the shift load into shared memory could not help.  And code4's
 146 VGPR is load-bearing - squeezing it to 128 spills 68-72 bytes per thread and
 costs a fifth of the kernel.  Both are reverted; the schedules stay as they were.
+
+### MXFP4 software pipeline and merged KPAR accumulators
+
+The MXFP4 N64/N128 loops software-pipeline the K steps: the next step's
+weight, shift and activation loads are issued before the wait on the current
+ones, and the eight folds are interleaved with the MMAs they feed (only two
+fold results live instead of all eight).  The wait is a bare
+`s_waitcnt vmcnt(0)`: the old `v_mov_b32` token operand lets the register
+allocator copy the still-in-flight load register before the wait, which reads
+stale data whenever the copy is not coalesced.  The odd tail is predicated
+inside the loop so the merge blocks stop copying the accumulators, and the two
+K32 halves of a pair accumulate into one set (the interleave leaves ~80
+instructions between updates of the same tile).  VGPR falls to 124/115
+(N128 single-M L1/L2), 81/78 (N64) and 162/156 (MT2), restoring two/three
+CTAs per CU.  Kernel-level L1/L2 times on the slowest rank at 8/16/32/64
+tokens are 219.7/120.0, 222.5/121.6, 249.0/132.8 and 371.1/206.5 us for the
+single-M schedules; the retuned ladder selects MT2 from 8 (L1) / 9 (L2) rows
+per expert, bringing the 8-rank step to 422/430/461/546 us at 8/16/32/64
+tokens.
 
 
 Experiments that were tried and rejected, so they are not repeated:
@@ -505,8 +531,9 @@ A lane loads 16 nibble bytes per (N32, K64) block, covering two
 consecutive K32 slices, so the weight request count per K iteration is the
 same as FP8 and only the bytes halve.  The tile ladder differs from FP8
 because the kernels end up conversion-bound rather than bandwidth-bound: L2
-takes N128 from the first routed row, L1 needs about twelve rows per expert,
-and both switch to the MT2 schedule at twenty, where one converted weight
+takes N128 from the first routed row, L1 takes N64 below 7 routed rows per
+expert (N128 in the narrow band above), and both switch to the MT2 schedule
+from 8 (L1) / 9 (L2) routed rows per expert, where one converted weight
 fragment feeds two M tiles and the conversion count halves.
 
 ### Running the routed experts from SGLang

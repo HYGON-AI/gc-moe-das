@@ -52,9 +52,23 @@ __device__ __forceinline__ void hcu_buf_wait0(uint32_t& tok) {
                  : "+v"(tok) : : "memory");
 }
 
+// Full drain with no data operand, for the software-pipelined loops.  The
+// token form above lets the register allocator copy the loaded register into
+// the asm operand before the wait (e.g. v_mov tmp, raw before s_waitcnt), and
+// the copy then reads the in-flight register: stale data.  Volatile inline
+// asm is a scheduling boundary, so consumers stay after a bare wait.
+__device__ __forceinline__ void hcu_buf_wait_all() {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+}
+
 // Partial drain: allow N loads to still be in flight, so a consumer of the
 // oldest loads can start before the rest arrive.  A macro because vmcnt needs
 // an immediate and `#N` only stringifies macro parameters.
 #define HCU_BUF_WAITN(N, TOK)                                            \
     asm volatile("s_waitcnt vmcnt(" #N ")\n\tv_mov_b32 %0, %0"          \
                  : "+v"(TOK) : : "memory")
+
+// Compile-time index tag for the double-buffered 4-bit K loop: stage buffers
+// are indexed with this instead of a runtime ping-pong, so every array slot is
+// a register the compiler can name statically.
+template <int V> struct hcu_buf_idx { static constexpr int value = V; };
