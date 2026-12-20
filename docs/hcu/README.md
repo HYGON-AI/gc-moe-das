@@ -475,7 +475,7 @@ instructions between updates of the same tile).  VGPR falls to 124/115
 CTAs per CU.  Kernel-level L1/L2 times on the slowest rank at 8/16/32/64
 tokens are 219.7/120.0, 222.5/121.6, 249.0/132.8 and 371.1/206.5 us for the
 single-M schedules; the retuned ladder selects MT2 from 8 (L1) / 9 (L2) rows
-per expert, bringing the 8-rank step to 422/430/461/546 us at 8/16/32/64
+per expert, bringing the 8-rank step to 425/429/459/545 us at 8/16/32/64
 tokens.
 
 
