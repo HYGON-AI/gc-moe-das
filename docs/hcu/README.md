@@ -676,6 +676,8 @@ predates W4A8.
 | --- | --- | --- |
 | DeepGEMM | 384-expert EP8 accuracy | 8/8 ranks at 0/1/8/32/64 tokens; cosine 0.9965-0.9992; max_abs <= 5.6e-3 |
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
+| DeepGEMM W4A8 | 192-expert EP8 accuracy | 8/8 ranks at 8/64 tokens; cosine 0.99977-0.99978; max_abs <= 7.3e-4 |
+| DeepGEMM W4A8 | 192-expert latency | 630 / 629 / 629 / 624 us at 8 / 16 / 32 / 64 tokens (unified flow) |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
 | Native FP8+IPC | 8-expert latency | 0.28 / 0.32 / 0.84 / 1.61 ms at 1 / 8 / 32 / 64 tokens |
@@ -690,10 +692,14 @@ padded ids or the full contribution buffer.  DeepGEMM remains the production
 latency default.  The benchmark excludes the optional expert-statistics gather
 (it passes `stats=None`).
 
-DeepGEMM exposes both W4A8 (FP4 weights with UE8M0 K32 scales) and W8A8
-(FP8 E4M3 weights with one FP32 scale per output channel, FP8 E4M3 activations
-with one FP32 scale per token).  The W8A8 path is the format-aligned
-comparison for native per-channel FP8:
+DeepGEMM exposes both W4A8 (signed INT4 weights with one FP32 scale per output
+channel, INT8 activations with one FP32 scale per token) and W8A8 (FP8 E4M3
+weights with one FP32 scale per output channel, FP8 E4M3 activations with one
+FP32 scale per token).  In the installed wheel the W4A8 mode runs the unified
+multi-kernel flow (`decode=0`), while the fused decode-phased kernel is
+W8A8-only; that is why W4A8 is slower than W8A8 phased at 8-32 tokens despite
+its smaller weight stream.  The W8A8 path is the format-aligned comparison for
+native per-channel FP8:
 
 | 192-expert FP8 path | cosine | latency |
 | --- | --- | --- |
