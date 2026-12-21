@@ -84,8 +84,9 @@ def setup(sym_buffer):
     # in bf16 is exact and halves both the scatter and the combine traffic.
     contrib = _uncached(allocator, (ranks, capacity, topk, hidden),
                         torch.bfloat16, device, pools)
-    # 0 = id table published, 1 = contributions done, 2 = activations written
-    flags = _uncached(allocator, (3,), torch.int32, device, pools)
+    # 0 = id table published, 1 = contributions done, 2 = activations written,
+    # 3 = block completion counter reset by the last block (fused quantize+route).
+    flags = _uncached(allocator, (4,), torch.int32, device, pools)
     flags.zero_()
     # Expert ids fit in 16 bits (<= 65535 experts), so the gathered table is
     # int16: half the dispatch metadata on the fabric and in the route build.

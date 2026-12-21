@@ -68,35 +68,12 @@ __device__ __forceinline__ void hcu_store_system(int* pointer, int value) {
 
 // Eight bf16 values per thread: one 16 B read, one 8 B write.  Same math as
 // the scalar version (bit-identical output), 27-39% faster.
-__global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
-                                             uint8_t* out, float* scale,
-                                             int rows, int hidden,
-                                             const int64_t* ids,
-                                             int16_t* ids_all,
-                                             int16_t* ids_self, int* my_flags,
-                                             int rank, int id_count,
-                                             int epoch) {
-    // Block 0 stages the routed ids and publishes them immediately: the table
-    // is a few KB, so a peer can build its routes while this rank is still
-    // quantizing.  The flag says nothing about x_all; that is flag[2] below.
-    if (ids != nullptr && blockIdx.x == 0) {
-        for (int i = threadIdx.x; i < id_count; i += blockDim.x) {
-            const int16_t v = (int16_t)ids[i];
-            ids_all[i] = v;
-            ids_self[rank * id_count + i] = v;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __threadfence_system();
-            hcu_store_system(my_flags + 0, epoch);
-        }
-    }
-    // One wave (64 lanes) per row: the row max is a shuffle butterfly, so the
-    // kernel needs no shared memory and no barriers at all.
-    const int lane = threadIdx.x & 63;
-    const int rows_per_block = blockDim.x >> 6;
-    const int row = blockIdx.x * rows_per_block + (threadIdx.x >> 6);
-    if (row >= rows) return;
+//
+// One 64-lane wave per row; the row max is a shuffle butterfly, so the
+// quantization needs no shared memory and no barriers.
+__device__ __forceinline__ void hcu_quantize_row_fp8(
+        const __hip_bfloat16* x, uint8_t* out, float* scale, int row,
+        int hidden, int lane) {
     const int vecs = hidden >> 3;
     const uint4* src =
         reinterpret_cast<const uint4*>(x + (int64_t)row * hidden);
@@ -135,6 +112,38 @@ __global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
         }
         dst[i] = o;
     }
+}
+
+// Standalone quantization kernel used by the non-MXFP4 path, with the option
+// to stage and publish the routed ids in block 0.
+__global__ void hcu_quantize_rows_fp8_kernel(const __hip_bfloat16* x,
+                                             uint8_t* out, float* scale,
+                                             int rows, int hidden,
+                                             const int64_t* ids,
+                                             int16_t* ids_all,
+                                             int16_t* ids_self, int* my_flags,
+                                             int rank, int id_count,
+                                             int epoch) {
+    // Block 0 stages the routed ids and publishes them immediately: the table
+    // is a few KB, so a peer can build its routes while this rank is still
+    // quantizing.  The flag says nothing about x_all; that is flag[2] below.
+    if (ids != nullptr && blockIdx.x == 0) {
+        for (int i = threadIdx.x; i < id_count; i += blockDim.x) {
+            const int16_t v = (int16_t)ids[i];
+            ids_all[i] = v;
+            ids_self[rank * id_count + i] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            hcu_store_system(my_flags + 0, epoch);
+        }
+    }
+    const int lane = threadIdx.x & 63;
+    const int rows_per_block = blockDim.x >> 6;
+    const int row = blockIdx.x * rows_per_block + (threadIdx.x >> 6);
+    if (row < rows)
+        hcu_quantize_row_fp8(x, out, scale, row, hidden, lane);
 }
 
 __global__ void hcu_quantize_routes_fp8_kernel(const __hip_bfloat16* x,
@@ -999,21 +1008,11 @@ __device__ __forceinline__ int hcu_eplb_phys(const int32_t* meta, int num_logica
     return (int)((word >> ((idx & 1) * 16)) & 0xffffu);
 }
 
-__global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
-                                       int* counts, int* offsets,
-                                       int* route_src, int* route_token,
-                                       int* route_slot, int rank, int e_local,
-                                       int ranks, int capacity, int topk,
-                                       int16_t* const* peer_ids,
-                                       int* const* peer_flags, int count,
-                                       int epoch, const int32_t* eplb_meta,
-                                       int num_logical) {
-    __shared__ int hist[512];
-    const int tid = threadIdx.x;
-    if (tid == 0) {
-        __threadfence_system();
-        hcu_store_system(my_flags + 2, epoch);
-    }
+// Wait for every peer's id slice, then copy them into ids_g.  The local slice
+// is already staged at rank * count.
+__device__ __forceinline__ void hcu_gather_peer_ids(
+        int16_t* ids_g, int16_t* const* peer_ids, int* const* peer_flags,
+        int rank, int ranks, int count, int epoch, int tid) {
     // One thread per remote source waits for its id table (published during
     // that peer's quantization), then the block copies the slices in parallel.
     if (tid < ranks && tid != rank) {
@@ -1021,60 +1020,73 @@ __global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
         }
     }
     __syncthreads();
-    if (count > 0) {
-        // 16 B vectors: one block then moves a peer slice in a handful of
-        // loads instead of 12 dependent 2 B loads per thread.
-        if ((count & 7) == 0) {
-            const int vecs = count >> 3;
-            for (int i = tid; i < ranks * vecs; i += blockDim.x) {
-                const int src = i / vecs;
-                if (src == rank) continue;
-                const int off = (i - src * vecs) << 3;
-                *reinterpret_cast<uint4*>(ids_g + src * count + off) =
-                    *reinterpret_cast<const uint4*>(peer_ids[src] + off);
-            }
-        } else {
-            for (int i = tid; i < ranks * count; i += blockDim.x) {
-                const int src = i / count;
-                if (src == rank) continue;
-                const int off = i - src * count;
-                ids_g[src * count + off] = peer_ids[src][off];
-            }
+    if (count <= 0) return;
+    // 16 B vectors: one block then moves a peer slice in a handful of loads
+    // instead of 12 dependent 2 B loads per thread.
+    if ((count & 7) == 0) {
+        const int vecs = count >> 3;
+        for (int i = tid; i < ranks * vecs; i += blockDim.x) {
+            const int src = i / vecs;
+            if (src == rank) continue;
+            const int off = (i - src * vecs) << 3;
+            *reinterpret_cast<uint4*>(ids_g + src * count + off) =
+                *reinterpret_cast<const uint4*>(peer_ids[src] + off);
+        }
+    } else {
+        for (int i = tid; i < ranks * count; i += blockDim.x) {
+            const int src = i / count;
+            if (src == rank) continue;
+            const int off = i - src * count;
+            ids_g[src * count + off] = peer_ids[src][off];
         }
     }
     __syncthreads();
-    if (count <= 0) {
-        // Empty batch: publish zero counts/offsets so dispatch, the GEMMs and
-        // scatter see an empty route list instead of stale workspace contents.
-        for (int e = tid; e <= e_local; e += blockDim.x) {
-            if (e < e_local) counts[e] = 0;
-            offsets[e] = 0;
-        }
-        return;
+}
+
+// Map a route's logical expert to a local expert index, or -1 when it is not
+// handled by this rank.
+__device__ __forceinline__ int hcu_route_local(
+        int expert, int i, int rows_per_rank, int topk, int low,
+        int e_local, const int32_t* eplb_meta, int num_logical) {
+    if (eplb_meta != nullptr) {
+        if (expert < 0 || expert >= num_logical) return -1;
+        const int row = i / topk;
+        const int source = row / rows_per_rank;
+        const int token = row - source * rows_per_rank;
+        const int slot = i - row * topk;
+        const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
+                                      token * topk + slot + source);
+        if (phy < low || phy >= low + e_local) return -1;
+        return phy - low;
     }
-    const int16_t* ids = ids_g;
+    if (expert < low || expert >= low + e_local) return -1;
+    return expert - low;
+}
+
+__device__ __forceinline__ void hcu_zero_route_workspace(
+        int* counts, int* offsets, int e_local, int tid) {
+    for (int e = tid; e <= e_local; e += blockDim.x) {
+        if (e < e_local) counts[e] = 0;
+        offsets[e] = 0;
+    }
+}
+
+// Build the local route table from the gathered id table.  Shared hist is
+// sized for 512 local experts by the callers.
+__device__ __forceinline__ void hcu_build_route_table(
+        const int16_t* ids, int* counts, int* offsets, int* route_src,
+        int* route_token, int* route_slot, int* hist, int rank, int e_local,
+        int ranks, int rows_per_rank, int topk, const int32_t* eplb_meta,
+        int num_logical, int tid) {
     const int low = rank * e_local;
     for (int e = tid; e < e_local; e += blockDim.x) hist[e] = 0;
     __syncthreads();
-    const int total = ranks * capacity * topk;
+    const int total = ranks * rows_per_rank * topk;
     for (int i = tid; i < total; i += blockDim.x) {
-        const int expert = ids[i];
-        int local;
-        if (eplb_meta != nullptr) {
-            if (expert < 0 || expert >= num_logical) continue;
-            const int row = i / topk;
-            const int source = row / capacity;
-            const int token = row - source * capacity;
-            const int slot = i - row * topk;
-            const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
-                                          token * topk + slot + source);
-            if (phy < low || phy >= low + e_local) continue;
-            local = phy - low;
-        } else {
-            if (expert < low || expert >= low + e_local) continue;
-            local = expert - low;
-        }
-        atomicAdd(&hist[local], 1);
+        const int local = hcu_route_local(
+            ids[i], i, rows_per_rank, topk, low, e_local, eplb_meta,
+            num_logical);
+        if (local >= 0) atomicAdd(&hist[local], 1);
     }
     __syncthreads();
     if (tid == 0) {
@@ -1090,27 +1102,51 @@ __global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
     }
     __syncthreads();
     for (int i = tid; i < total; i += blockDim.x) {
-        const int expert = ids[i];
+        const int local = hcu_route_local(
+            ids[i], i, rows_per_rank, topk, low, e_local, eplb_meta,
+            num_logical);
+        if (local < 0) continue;
         const int row = i / topk;
-        const int source = row / capacity;
-        const int token = row - source * capacity;
+        const int source = row / rows_per_rank;
+        const int token = row - source * rows_per_rank;
         const int slot = i - row * topk;
-        int local;
-        if (eplb_meta != nullptr) {
-            if (expert < 0 || expert >= num_logical) continue;
-            const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
-                                          token * topk + slot + source);
-            if (phy < low || phy >= low + e_local) continue;
-            local = phy - low;
-        } else {
-            if (expert < low || expert >= low + e_local) continue;
-            local = expert - low;
-        }
         const int pos = atomicAdd(&hist[local], 1);
         route_src[pos] = source;
         route_token[pos] = token;
         route_slot[pos] = slot;
     }
+}
+
+// Announce that this rank's activations are written, pull the peers' id slices
+// and build the route list -- one block, one launch.  Enqueued after the
+// quantization, so flag[2] here means "x_all is complete"; the dispatch waits
+// on it per source, which keeps a global barrier off the critical path.
+__global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
+                                       int* counts, int* offsets,
+                                       int* route_src, int* route_token,
+                                       int* route_slot, int rank, int e_local,
+                                       int ranks, int capacity, int topk,
+                                       int16_t* const* peer_ids,
+                                       int* const* peer_flags, int count,
+                                       int epoch, const int32_t* eplb_meta,
+                                       int num_logical) {
+    __shared__ int hist[512];
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        __threadfence_system();
+        hcu_store_system(my_flags + 2, epoch);
+    }
+    hcu_gather_peer_ids(ids_g, peer_ids, peer_flags, rank, ranks, count,
+                        epoch, tid);
+    if (count <= 0) {
+        // Empty batch: publish zero counts/offsets so dispatch, the GEMMs and
+        // scatter see an empty route list instead of stale workspace contents.
+        hcu_zero_route_workspace(counts, offsets, e_local, tid);
+        return;
+    }
+    hcu_build_route_table(ids_g, counts, offsets, route_src, route_token,
+                          route_slot, hist, rank, e_local, ranks, capacity,
+                          topk, eplb_meta, num_logical, tid);
 }
 
 extern "C" int hcu_route_build(void* ids_g, void* my_flags, void* counts,
@@ -1127,6 +1163,96 @@ extern "C" int hcu_route_build(void* ids_g, void* my_flags, void* counts,
         (int*)route_src, (int*)route_token, (int*)route_slot, rank, e_local,
         ranks, capacity, topk, (int16_t* const*)peer_ids,
         (int* const*)peer_flags, count, epoch, (const int32_t*)eplb_meta,
+        num_logical);
+    return (int)hipGetLastError();
+}
+
+// Fused input quantization + id staging + route construction for MXFP4.
+//
+// Block 0 stages and publishes the id table, waits for the peers' id tables
+// and builds the route list; blocks 1..gridDim.x-1 quantize the input rows in
+// parallel with that route build.  The last quantize block to finish publishes
+// flag[2] (activations written) after a system-scope fence; flags[3] is the
+// completion counter and is reset by that block for the next epoch.
+__global__ void hcu_quantize_route_fp8_kernel(
+        const __hip_bfloat16* x, uint8_t* out, float* scale,
+        int rows, int hidden, const int64_t* ids,
+        int16_t* ids_all, int16_t* ids_g, int* my_flags,
+        int* counts, int* offsets, int* route_src, int* route_token,
+        int* route_slot, int rank, int e_local, int ranks, int topk,
+        int16_t* const* peer_ids, int* const* peer_flags,
+        int epoch, const int32_t* eplb_meta, int num_logical) {
+    __shared__ int hist[512];
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0) {
+        if (rows <= 0) {
+            if (tid == 0) {
+                __threadfence_system();
+                hcu_store_system(my_flags + 0, epoch);
+                hcu_store_system(my_flags + 2, epoch);
+            }
+            hcu_zero_route_workspace(counts, offsets, e_local, tid);
+            return;
+        }
+        const int id_count = rows * topk;
+        for (int i = tid; i < id_count; i += blockDim.x) {
+            const int16_t v = (int16_t)ids[i];
+            ids_all[i] = v;
+            ids_g[rank * id_count + i] = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            hcu_store_system(my_flags + 0, epoch);
+        }
+        hcu_gather_peer_ids(ids_g, peer_ids, peer_flags, rank, ranks,
+                            id_count, epoch, tid);
+        hcu_build_route_table(ids_g, counts, offsets, route_src, route_token,
+                              route_slot, hist, rank, e_local, ranks, rows,
+                              topk, eplb_meta, num_logical, tid);
+        return;
+    }
+    // Quantize blocks: one wave (64 lanes) per row, no shared memory needed.
+    const int lane = threadIdx.x & 63;
+    const int rows_per_block = blockDim.x >> 6;
+    const int row = (blockIdx.x - 1) * rows_per_block + (threadIdx.x >> 6);
+    if (row < rows)
+        hcu_quantize_row_fp8(x, out, scale, row, hidden, lane);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int nq = (int)gridDim.x - 1;
+        const int old = atomicAdd(my_flags + 3, 1);
+        if (old == nq - 1) {
+            hcu_store_system(my_flags + 3, 0);
+            __threadfence_system();
+            hcu_store_system(my_flags + 2, epoch);
+        }
+    }
+}
+
+extern "C" int hcu_quantize_route_fp8(
+        const void* x, void* out, void* scale, int rows, int hidden,
+        const void* ids, void* ids_all, void* ids_g,
+        void* my_flags, void* counts, void* offsets,
+        void* route_src, void* route_token, void* route_slot,
+        int rank, int e_local, int ranks, int topk, int epoch,
+        void* peer_ids, void* peer_flags,
+        const void* eplb_meta, int num_logical, hipStream_t stream) {
+    if (ranks <= 0) return 0;
+    if (e_local > 512) return 2;
+    if (rows > 0 && (hidden & 7)) return 2;
+    const int rows_per_block = HCU_THREADS / 64;
+    const int qblocks =
+        rows > 0 ? (rows + rows_per_block - 1) / rows_per_block : 0;
+    const int blocks = 1 + qblocks;
+    hcu_quantize_route_fp8_kernel<<<blocks, HCU_THREADS, 0, stream>>>(
+        (const __hip_bfloat16*)x, (uint8_t*)out, (float*)scale,
+        rows, hidden, (const int64_t*)ids, (int16_t*)ids_all,
+        (int16_t*)ids_g, (int*)my_flags, (int*)counts, (int*)offsets,
+        (int*)route_src, (int*)route_token, (int*)route_slot,
+        rank, e_local, ranks, topk, (int16_t* const*)peer_ids,
+        (int* const*)peer_flags, epoch, (const int32_t*)eplb_meta,
         num_logical);
     return (int)hipGetLastError();
 }

@@ -218,6 +218,10 @@ GC_MOE_HCU_CODE4=1 bash scripts/run_hcu.sh bench --native --experts 192 \
 GC_MOE_HCU_DG_MODE=w8a8 MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 \
   bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
       --tokens 8 16 32 --warmup 5 --iters 20
+
+# DeepGEMM W4A8 (signed INT4 weights, INT8 activations; default mode)
+bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
+    --tokens 8 16 32 --warmup 5 --iters 20
 ```
 
 `bench` reports the slowest rank's per-step latency; `--routing global` spreads
@@ -229,47 +233,67 @@ the reference stays exact), and `--warmup` / `--iters` control the timing loop.
 8× BW1100 (gfx938), EP8, `hidden/intermediate = 5120/2304`, `topk = 6`,
 24 experts per rank, capacity 64, single request-order decode step. Latency is
 the slowest rank, median of repeated runs; bandwidth is the per-rank weight
-stream (`430.5 MiB` MXFP4, `405.9 MiB` code4, `810.9 MiB` FP8) divided by the
-step time, against a measured read peak of 1897 GB/s.
+stream (`430.5 MiB` MXFP4, `405.9 MiB` code4 and DeepGEMM W4A8, `810.9 MiB`
+FP8) divided by the step time, against a measured read peak of 1897 GB/s.
 
-| tokens/rank | MXFP4 | **code4** | DeepGEMM W8A8 phased |
-| --- | --- | --- | --- |
-| 8 | 440 µs | **361 µs** | 505 µs |
-| 16 | 447 µs | **373 µs** | 510 µs |
-| 32 | 489 µs | **416 µs** | 520 µs |
-| 64 | 732 µs | **584 µs** | 661 µs |
+| tokens/rank | MXFP4 | **code4** | DeepGEMM W8A8 phased | DeepGEMM W4A8 |
+| --- | --- | --- | --- | --- |
+| 8 | 425 µs | **377 µs** | 500 µs | 630 µs |
+| 16 | 429 µs | **390 µs** | 502 µs | 629 µs |
+| 32 | 459 µs | **431 µs** | 513 µs | 629 µs |
+| 64 | **545 µs** | 599 µs | 651 µs | 624 µs |
 
-| tokens/rank | MXFP4 | code4 | FP8 |
-| --- | --- | --- | --- |
-| 8 | 1026 GB/s (54%) | **1179 GB/s (62%)** | 1685 GB/s (89%) |
-| 16 | 1009 GB/s (53%) | **1142 GB/s (60%)** | 1669 GB/s (88%) |
-| 32 | 923 GB/s (49%) | **1023 GB/s (54%)** | 1636 GB/s (86%) |
-| 64 | 617 GB/s (33%) | **728 GB/s (38%)** | 1286 GB/s (68%) |
+| tokens/rank | MXFP4 | code4 | FP8 | DeepGEMM W4A8 |
+| --- | --- | --- | --- | --- |
+| 8 | 1063 GB/s (56%) | **1130 GB/s (60%)** | 1643 GB/s (87%) | 676 GB/s (36%) |
+| 16 | 1053 GB/s (55%) | **1091 GB/s (58%)** | 1607 GB/s (85%) | 677 GB/s (36%) |
+| 32 | 983 GB/s (52%) | **988 GB/s (52%)** | 1517 GB/s (80%) | 677 GB/s (36%) |
+| 64 | **828 GB/s (44%)** | 710 GB/s (37%) | 1374 GB/s (72%) | 682 GB/s (36%) |
 
 Reading the numbers:
 
-- **code4 is the fastest engine at every token count** — 12–20% ahead of MXFP4
-  and 12–29% ahead of the FP8 path over 8…64 tokens per rank — because it
-  removes the per-fragment MXFP4 table build from the K loop while carrying
-  5.7% fewer weight bytes.
+- **code4 is the fastest engine at 8–32 tokens; MXFP4 overtakes at 64.**
+  code4 cuts the step time by 6–11% against MXFP4 and 23–27% against the
+  native FP8 path over 8…32 tokens per rank, because it removes the
+  per-fragment MXFP4 table build from the K loop while carrying 5.7% fewer
+  weight bytes. At 64 tokens the pipelined MXFP4 schedule is 9% faster than
+  code4 and 16% faster than DeepGEMM's phased FP8 kernel. Both native 4-bit
+  paths finish ahead of DeepGEMM W8A8 phased at every token count (8–25% lower
+  latency).
+- **DeepGEMM W4A8 is the slowest DeepGEMM path at small token counts.** Its
+  signed-INT4 weights use the same 405.9 MiB per-rank stream as code4, but the
+  installed wheel runs W4A8 through the unified multi-kernel flow (the fused
+  decode-phased kernel is W8A8-only), so it lands at 630/629/629/624 µs and
+  ~36% of peak bandwidth, 22–26% behind its W8A8 phased sibling at 8–32
+  tokens; at 64 tokens it edges past W8A8 phased (624 versus 651 µs) but
+  stays behind both native 4-bit paths.
 - **FP8 reaches the highest bandwidth but loses on bytes**: its per-step stream
-  is 1.9× the 4-bit one, so 86–88% of peak still finishes last in the 8–32 range.
+  is 1.9× the 4-bit one, so 80–87% of peak still loses to both 4-bit paths at
+  every token count and trails DeepGEMM's phased FP8 kernel by 4–9% at 8–32
+  tokens (it is only 5% faster at 64).
 - **The curve is flat from ~8 to ~32 tokens** because each rank already receives
   `tokens × topk` routes over its 24 experts (22 of 24 are touched at 8 tokens)
   and the rows per expert stay inside one 16-row M tile. Below that the step is
   launch-bound instead: the nine kernel launches cost ~130 µs of host time
   (graph capture would remove it, but the native path does not support capture
   yet).
-- Kernel level (rows per expert 2…16): MXFP4 L1 241.5 µs / L2 129.9 µs, code4
-  179.7 µs / 104.5 µs. MXFP4 is issue-bound on the fold, not occupancy- or
-  load-bound: forcing two CTAs/CU on the fold kernel (+0.4%), staging the K32
-  scales in shared memory (+27…125%) and splitting the `vmcnt` drain
-  (+0.9…1.5%) were all measured and rejected.
+- Kernel level (slowest rank, single-M schedules, 2/4/8/16 rows per expert):
+  MXFP4 L1/L2 is 219.7/120.0, 222.5/121.6, 249.0/132.8 and 371.1/206.5 µs;
+  code4 is 179.7/104.5 µs at 2 rows. The MXFP4 fold is now software-pipelined
+  with the MMA issue — the next K step's loads are issued before the wait on
+  the current ones, the folds are interleaved with the MMAs they feed and both
+  K32 halves share one accumulator set — cutting VGPR from 188/179 to 124/115
+  (N128 single-M, two CTAs/CU), 108/110 to 81/78 (N64, three CTAs/CU) and 256
+  to 162/156 (MT2). The retuned ladder selects MT2 from 8 (L1) / 9 (L2) rows
+  per expert.
 - **With few experts the balance flips.** At 6 experts per rank (48 total) the
-  weights are only ~108 MiB, so the step stops being weight-bound: code4 wins
-  below ~9 tokens/rank (152–186 µs), and above that DeepGEMM's phased FP8 kernel
-  takes over (395 µs versus 523 µs at 64 tokens) because it keeps three CTAs per
-  CU while the 4-bit MT2 ladder drops to one.
+  weights are only ~108 MiB, so the step stops being weight-bound: DeepGEMM's
+  phased FP8 kernel is already fastest at 1 token (153 µs versus 171–174 µs),
+  the three paths are within ~15 µs at 4–8 tokens (181–204 µs), and from 16
+  tokens up it takes over (207 µs versus 234–259 µs for the 4-bit paths, and
+  397 µs versus 536–540 µs at 64 tokens) because it keeps three CTAs per CU
+  while the 4-bit MT2 ladder drops to one. DeepGEMM W4A8 stays at ~540–570 µs
+  at 6 experts per rank, behind the phased W8A8 path at every token count.
 
 Full measurement records, per-kernel schedules and the rejected experiments are
 in [docs/hcu/README.md](docs/hcu/README.md).

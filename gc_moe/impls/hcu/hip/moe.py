@@ -532,16 +532,22 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
     num_logical = int(sym_buffer.num_logical_experts) if eplb is not None else 0
     stream = _stream(device)
     max_routes = sym_buffer._native_route_src.numel()
+    counts = sym_buffer._native_route_counts
+    offsets = sym_buffer._native_route_offsets
+    mxfp4 = len(l1_weights) == 3
 
     # Two independent readiness signals instead of one global barrier:
     #   flag[0] = id table published (block 0 of the quantize kernel)
-    #   flag[2] = activations written (the route build, enqueued after it)
+    #   flag[2] = activations written (published by the last quantize block of
+    #             the fused quantize+route launch, after a system fence)
     # The id exchange therefore overlaps the quantization, and the activation
     # pull waits per source only.
     state.epoch += 1
     _phase('start')
-    if tokens:
-        _check(lib, lib.hcu_quantize_rows_fp8_ids(
+    if mxfp4:
+        # Fused quantize + id staging + route build: one launch instead of
+        # two, with the route build overlapping the row quantization.
+        _check(lib, lib.hcu_quantize_route_fp8(
             _pt(sym_buffer.x),
             _pt(state.x_all),
             _pt(state.xs_all),
@@ -550,31 +556,48 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             _pt(state.ids_all),
             _pt(sym_buffer._native_ids_g),
             _pt(state.flags),
-            rank, tokens, topk, state.epoch, stream), 'quantize x + publish ids')
+            _pt(counts),
+            _pt(offsets),
+            _pt(sym_buffer._native_route_src),
+            _pt(sym_buffer._native_route_token),
+            _pt(sym_buffer._native_route_slot),
+            rank, local_experts, ranks, topk, state.epoch,
+            _pt(state.peer_ids),
+            _pt(state.peer_flags),
+            eplb_ptr, num_logical, stream), 'quantize + route build')
+        _phase('quant_route')
     else:
-        _check(lib, lib.hcu_publish_ids_empty(
-            _pt(state.flags), state.epoch, stream),
-            'publish empty ids')
-
-    _phase('quant_ids')
-    counts = sym_buffer._native_route_counts
-    offsets = sym_buffer._native_route_offsets
-    _phase('route')
-    _check(lib, lib.hcu_route_build(
-        _pt(sym_buffer._native_ids_g),
-        _pt(state.flags),
-        _pt(counts),
-        _pt(offsets),
-        _pt(sym_buffer._native_route_src),
-        _pt(sym_buffer._native_route_token),
-        _pt(sym_buffer._native_route_slot),
-        rank, local_experts, ranks, tokens, topk,
-        _pt(state.peer_ids),
-        _pt(state.peer_flags),
-        tokens * topk, state.epoch, eplb_ptr, num_logical, stream),
-        'route build')
-
-    _phase('dispatch')
+        if tokens:
+            _check(lib, lib.hcu_quantize_rows_fp8_ids(
+                _pt(sym_buffer.x),
+                _pt(state.x_all),
+                _pt(state.xs_all),
+                tokens, hidden,
+                _pt(sym_buffer.topk_idx),
+                _pt(state.ids_all),
+                _pt(sym_buffer._native_ids_g),
+                _pt(state.flags),
+                rank, tokens, topk, state.epoch, stream),
+                'quantize x + publish ids')
+        else:
+            _check(lib, lib.hcu_publish_ids_empty(
+                _pt(state.flags), state.epoch, stream),
+                'publish empty ids')
+        _phase('quant_ids')
+        _check(lib, lib.hcu_route_build(
+            _pt(sym_buffer._native_ids_g),
+            _pt(state.flags),
+            _pt(counts),
+            _pt(offsets),
+            _pt(sym_buffer._native_route_src),
+            _pt(sym_buffer._native_route_token),
+            _pt(sym_buffer._native_route_slot),
+            rank, local_experts, ranks, tokens, topk,
+            _pt(state.peer_ids),
+            _pt(state.peer_flags),
+            tokens * topk, state.epoch, eplb_ptr, num_logical, stream),
+            'route build')
+        _phase('route')
     _check(lib, lib.hcu_dispatch_rows_fp8(
         _pt(state.peer_x),
         _pt(state.peer_xs),
@@ -586,6 +609,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         _pt(sym_buffer._native_x_scale),
         max_routes, hidden, _pt(state.peer_flags),
         state.epoch, stream), 'gather rows')
+    _phase('dispatch')
 
     _phase('l1')
     routes = tokens * topk
@@ -620,7 +644,6 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
         _pt(state.flags),
         _pt(state.peer_flags),
         rank, ranks, state.epoch, stream), 'wait done')
-
     _phase('wait')
     if tokens:
         _check(lib, lib.hcu_combine_owners(

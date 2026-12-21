@@ -128,24 +128,35 @@ Mirrors the PPU structure with our own kernels:
   pull the routed rows.  Contributions live in a bf16 `contrib` buffer, which
   is exact because the per-route down output is bf16 as well.
 - `moe.py`: route construction, local expert launch, scatter and combine.
-  One decode is eight HIP kernels:
-  `quantize_rows_fp8_ids` (input FP8 + id staging), `route_build` (activation
-  flag, peer id gather, route table), `dispatch_rows_fp8` (routed row pull),
-  the L1 GEMM, `quantize_routes_fp8` (SwiGLU + FP8), the L2 GEMM, `wait_done`
-  and `combine_owners`, plus `scatter_contrib` whenever the L2 schedule has no
-  scatter epilogue of its own.
-  Three per-rank epoch flags carry readiness instead of a single barrier:
+  For MXFP4 routed weights one decode is eight HIP kernels:
+  `quantize_route_fp8` (input FP8 + id staging + route table in one launch),
+  `dispatch_rows_fp8` (routed row pull), the L1 GEMM, `quantize_routes_fp8`
+  (SwiGLU + FP8), the L2 GEMM, `scatter_contrib` (unless the L2 schedule has
+  a scatter epilogue), `wait_done` and `combine_owners`.  Other routed formats
+  keep the separate `quantize_rows_fp8_ids` and `route_build` kernels, and pay
+  one extra launch.
+  Four per-rank epoch slots carry readiness instead of a single barrier:
   `flags[0]` the int16 id table (published by block 0 of the quantize kernel,
   so the exchange overlaps with the quantization), `flags[2]` the local FP8
-  activations (published by `route_build`, which is enqueued after the
-  quantization) and `flags[1]` the scattered contributions.  The dispatch
-  waits on `flags[2]` of the single source each row comes from, so a slow rank
-  delays only its own rows rather than the whole step.  Route counting, prefix
-  offsets and route construction run in one block on the device.  Combine
-  reads only the owning rank's contribution for each route, which removes the
-  per-call zeroing of the full contribution buffer.  The decode path has no
-  host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
-  RCCL metadata exchange.
+  activations (published by `route_build` on the non-MXFP4 path, or by the
+  last quantize block of `quantize_route_fp8` after a system-scope fence),
+  `flags[1]` the scattered contributions and `flags[3]` the block completion
+  counter reset by the last quantize block.  The dispatch waits on `flags[2]`
+  of the single source each row comes from, so a slow rank delays only its own
+  rows rather than the whole step.  Route counting, prefix offsets and route
+  construction run in one block on the device.  Combine reads only the owning
+  rank's contribution for each route, which removes the per-call zeroing of
+  the full contribution buffer.  The decode path has no host barrier, no
+  `torch.cuda.synchronize`, no device-to-host copy and no RCCL metadata
+  exchange.
+
+  The MXFP4 quantize+route fusion overlaps the route build with the row
+  quantization and removes one launch (1-5% faster end to end from 8 to 128
+  tokens).  Fusing the dispatch into the L1 GEMM was measured slower because
+  peer activation reads and per-source waits enter the GEMM critical path;
+  fusing `wait_done` into `combine_owners` or into the scatter tail was also
+  slower (per-block spinning and per-thread system fences across the scatter
+  grid), so the one-block handshake stays separate.
 
   A persistent version of the same pipeline (one launch, whole-grid phase
   barriers, the structure of DeepGEMM's `decode_phased`) was implemented and
@@ -257,11 +268,14 @@ epilogue.  The per-channel-4-bit format keeps fp32 there: its scale is `amax / k
 chosen to minimise the requantisation error, i.e. a general float, and rounding
 it to bf16 or an exponent byte would undo that choice.
 
-A full sweep of the three schedules at every routed row count confirms the
-ladder above is already the best one for this format: L1 N64 below twelve rows
-(252.8 vs 255.7 us at eight), N128 from twelve (260.0 vs 277.7 at twelve), MT2
-from twenty (335.9 vs 512.2 at twenty), and L2 N128 throughout (134.9 vs 157.4
-at two).  So the remaining gap is inside the fold, not in the schedule.
+With the software-pipelined MXFP4 kernels the schedule sweep moves (slowest
+rank, dsv4.1-flash-192 with 24 local experts, tokens 20/28/32/36/48/64):
+L1 N64 below ~7 routed rows per expert (225.8 vs 227.1 us at 20 tokens), N128
+in the 7..8 band (229.2 vs 232.2 at 28), MT2 from 8 rows (239.2 vs 245.0 at
+32, 250.4 vs 280.5 at 48, 273.2 vs 369.9 at 64); L2 N128 below 9 rows
+(132.9 vs 137.2 at 32), MT2 from 9 (136.8 vs 141.0 at 36, 145.7 vs 154.5 at
+48, 166.1 vs 206.4 at 64).  So the remaining gap is inside the fold, not in
+the schedule.
 
 ## Why the fold cannot be made cheaper
 
@@ -429,11 +443,15 @@ CTAs, 65536 registers per CU):
 
 | schedule | VGPR | CTAs/CU |
 | --- | --- | --- |
-| N128 single-M L1 (MXFP4) | 130 | 1 |
-| N128 single-M L2 (MXFP4) | 122 | **2** |
-| N128 MT2 L1/L2 (MXFP4) | 193 / 188 | 1 |
-| N64 L1/L2 (MXFP4) | 81 / 80 | **3** |
+| N128 single-M L1 (MXFP4) | 124 | **2** |
+| N128 single-M L2 (MXFP4) | 115 | **2** |
+| N128 MT2 L1/L2 (MXFP4) | 162 / 156 | 1 |
+| N64 L1/L2 (MXFP4) | 81 / 78 | **3** |
 | N128 single-M L1/L2 (code4) | 146 / 143 | 1 |
+
+(The MXFP4 rows are after the software-pipelined rewrite and merged
+accumulators below; the A/B table underneath was measured on the earlier
+single-buffer kernel.)
 
 The L1 single-M kernel is two registers above the two-CTA limit, so the occupancy
 target was made a template parameter and set to two for the single-M
@@ -451,6 +469,25 @@ So doubling the resident CTAs of the K32 fold kernel changes nothing measurable
 also why moving the shift load into shared memory could not help.  And code4's
 146 VGPR is load-bearing - squeezing it to 128 spills 68-72 bytes per thread and
 costs a fifth of the kernel.  Both are reverted; the schedules stay as they were.
+
+### MXFP4 software pipeline and merged KPAR accumulators
+
+The MXFP4 N64/N128 loops software-pipeline the K steps: the next step's
+weight, shift and activation loads are issued before the wait on the current
+ones, and the eight folds are interleaved with the MMAs they feed (only two
+fold results live instead of all eight).  The wait is a bare
+`s_waitcnt vmcnt(0)`: the old `v_mov_b32` token operand lets the register
+allocator copy the still-in-flight load register before the wait, which reads
+stale data whenever the copy is not coalesced.  The odd tail is predicated
+inside the loop so the merge blocks stop copying the accumulators, and the two
+K32 halves of a pair accumulate into one set (the interleave leaves ~80
+instructions between updates of the same tile).  VGPR falls to 124/115
+(N128 single-M L1/L2), 81/78 (N64) and 162/156 (MT2), restoring two/three
+CTAs per CU.  Kernel-level L1/L2 times on the slowest rank at 8/16/32/64
+tokens are 219.7/120.0, 222.5/121.6, 249.0/132.8 and 371.1/206.5 us for the
+single-M schedules; the retuned ladder selects MT2 from 8 (L1) / 9 (L2) rows
+per expert, bringing the 8-rank step to 425/429/459/545 us at 8/16/32/64
+tokens.
 
 
 Experiments that were tried and rejected, so they are not repeated:
@@ -505,8 +542,9 @@ A lane loads 16 nibble bytes per (N32, K64) block, covering two
 consecutive K32 slices, so the weight request count per K iteration is the
 same as FP8 and only the bytes halve.  The tile ladder differs from FP8
 because the kernels end up conversion-bound rather than bandwidth-bound: L2
-takes N128 from the first routed row, L1 needs about twelve rows per expert,
-and both switch to the MT2 schedule at twenty, where one converted weight
+takes N128 from the first routed row, L1 takes N64 below 7 routed rows per
+expert (N128 in the narrow band above), and both switch to the MT2 schedule
+from 8 (L1) / 9 (L2) routed rows per expert, where one converted weight
 fragment feeds two M tiles and the conversion count halves.
 
 ### Running the routed experts from SGLang
@@ -649,6 +687,8 @@ predates W4A8.
 | --- | --- | --- |
 | DeepGEMM | 384-expert EP8 accuracy | 8/8 ranks at 0/1/8/32/64 tokens; cosine 0.9965-0.9992; max_abs <= 5.6e-3 |
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
+| DeepGEMM W4A8 | 192-expert EP8 accuracy | 8/8 ranks at 8/64 tokens; cosine 0.99977-0.99978; max_abs <= 7.3e-4 |
+| DeepGEMM W4A8 | 192-expert latency | 630 / 629 / 629 / 624 us at 8 / 16 / 32 / 64 tokens (unified flow) |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
 | Native FP8+IPC | 8-expert latency | 0.28 / 0.32 / 0.84 / 1.61 ms at 1 / 8 / 32 / 64 tokens |
@@ -663,10 +703,14 @@ padded ids or the full contribution buffer.  DeepGEMM remains the production
 latency default.  The benchmark excludes the optional expert-statistics gather
 (it passes `stats=None`).
 
-DeepGEMM exposes both W4A8 (FP4 weights with UE8M0 K32 scales) and W8A8
-(FP8 E4M3 weights with one FP32 scale per output channel, FP8 E4M3 activations
-with one FP32 scale per token).  The W8A8 path is the format-aligned
-comparison for native per-channel FP8:
+DeepGEMM exposes both W4A8 (signed INT4 weights with one FP32 scale per output
+channel, INT8 activations with one FP32 scale per token) and W8A8 (FP8 E4M3
+weights with one FP32 scale per output channel, FP8 E4M3 activations with one
+FP32 scale per token).  In the installed wheel the W4A8 mode runs the unified
+multi-kernel flow (`decode=0`), while the fused decode-phased kernel is
+W8A8-only; that is why W4A8 is slower than W8A8 phased at 8-32 tokens despite
+its smaller weight stream.  The W8A8 path is the format-aligned comparison for
+native per-channel FP8:
 
 | 192-expert FP8 path | cosine | latency |
 | --- | --- | --- |
