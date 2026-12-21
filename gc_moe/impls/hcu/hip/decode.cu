@@ -995,17 +995,38 @@ extern "C" int hcu_publish_ids_empty(void* my_flags, int epoch,
 // it per source, which keeps a global barrier off the critical path.
 // Fused-EPLB lookup: logical expert -> physical slot for a route.  The key
 // (token*topk + slot + source rank) is known to every rank, so the copy picked
-// for a route is the same whichever rank evaluates it, and each copy is chosen
-// round-robin over the expert's head count.  `meta` is the compact
+// for a route is the same whichever rank evaluates it.  `meta` is the compact
 // `[heads[E_logical] | uint16 slots[P]]` table from build_eplb_metas.
-__device__ __forceinline__ int hcu_eplb_phys(const int32_t* meta, int num_logical,
-                                             int logical, int key) {
+//
+// The HCU planner caps copies at two, so the common cnt==1/2 cases avoid the
+// integer modulo; `split_copies` lets a replicated expert stay on its primary
+// copy when its global route count fits in a single weight pass.
+__device__ __forceinline__ int hcu_eplb_slot(
+        const int32_t* meta, int num_logical, int logical, int key,
+        bool split_copies) {
     const uint32_t head = (uint32_t)meta[logical];
     const int cnt = (int)(head >> 16);
     const int base = (int)(head & 0xffffu);
-    const int idx = base + (key % cnt);
+    int off = 0;
+    if (split_copies && cnt > 1) {
+        if (cnt == 2) off = key & 1;
+        else off = key % cnt;
+    }
+    const int idx = base + off;
     const uint32_t word = (uint32_t)meta[num_logical + (idx >> 1)];
     return (int)((word >> ((idx & 1) * 16)) & 0xffffu);
+}
+
+__device__ __forceinline__ int hcu_eplb_phys(const int32_t* meta, int num_logical,
+                                             int logical, int key) {
+    return hcu_eplb_slot(meta, num_logical, logical, key, true);
+}
+
+__device__ __forceinline__ int hcu_eplb_slot_policy(
+        const int32_t* meta, int num_logical, int logical, int key,
+        const int* split) {
+    return hcu_eplb_slot(meta, num_logical, logical, key,
+                         split == nullptr || split[logical] != 0);
 }
 
 // Wait for every peer's id slice, then copy them into ids_g.  The local slice
@@ -1047,15 +1068,17 @@ __device__ __forceinline__ void hcu_gather_peer_ids(
 // handled by this rank.
 __device__ __forceinline__ int hcu_route_local(
         int expert, int i, int rows_per_rank, int topk, int low,
-        int e_local, const int32_t* eplb_meta, int num_logical) {
+        int e_local, const int32_t* eplb_meta, int num_logical,
+        const int* eplb_split) {
     if (eplb_meta != nullptr) {
         if (expert < 0 || expert >= num_logical) return -1;
         const int row = i / topk;
         const int source = row / rows_per_rank;
         const int token = row - source * rows_per_rank;
         const int slot = i - row * topk;
-        const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
-                                      token * topk + slot + source);
+        const int phy = hcu_eplb_slot_policy(
+            eplb_meta, num_logical, expert, token * topk + slot + source,
+            eplb_split);
         if (phy < low || phy >= low + e_local) return -1;
         return phy - low;
     }
@@ -1077,7 +1100,7 @@ __device__ __forceinline__ void hcu_build_route_table(
         const int16_t* ids, int* counts, int* offsets, int* route_src,
         int* route_token, int* route_slot, int* hist, int rank, int e_local,
         int ranks, int rows_per_rank, int topk, const int32_t* eplb_meta,
-        int num_logical, int tid) {
+        int num_logical, const int* eplb_split, int tid) {
     const int low = rank * e_local;
     for (int e = tid; e < e_local; e += blockDim.x) hist[e] = 0;
     __syncthreads();
@@ -1085,7 +1108,7 @@ __device__ __forceinline__ void hcu_build_route_table(
     for (int i = tid; i < total; i += blockDim.x) {
         const int local = hcu_route_local(
             ids[i], i, rows_per_rank, topk, low, e_local, eplb_meta,
-            num_logical);
+            num_logical, eplb_split);
         if (local >= 0) atomicAdd(&hist[local], 1);
     }
     __syncthreads();
@@ -1104,7 +1127,7 @@ __device__ __forceinline__ void hcu_build_route_table(
     for (int i = tid; i < total; i += blockDim.x) {
         const int local = hcu_route_local(
             ids[i], i, rows_per_rank, topk, low, e_local, eplb_meta,
-            num_logical);
+            num_logical, eplb_split);
         if (local < 0) continue;
         const int row = i / topk;
         const int source = row / rows_per_rank;
@@ -1146,7 +1169,7 @@ __global__ void hcu_route_build_kernel(int16_t* ids_g, int* my_flags,
     }
     hcu_build_route_table(ids_g, counts, offsets, route_src, route_token,
                           route_slot, hist, rank, e_local, ranks, capacity,
-                          topk, eplb_meta, num_logical, tid);
+                          topk, eplb_meta, num_logical, nullptr, tid);
 }
 
 extern "C" int hcu_route_build(void* ids_g, void* my_flags, void* counts,
@@ -1174,15 +1197,21 @@ extern "C" int hcu_route_build(void* ids_g, void* my_flags, void* counts,
 // parallel with that route build.  The last quantize block to finish publishes
 // flag[2] (activations written) after a system-scope fence; flags[3] is the
 // completion counter and is reset by that block for the next epoch.
+//
+// With EPLB, block 0 also counts global routes per logical expert and keeps a
+// replicated expert on its primary copy when the count fits one weight pass;
+// the per-route combine owner is precomputed here once for the whole token.
 __global__ void hcu_quantize_route_fp8_kernel(
         const __hip_bfloat16* x, uint8_t* out, float* scale,
         int rows, int hidden, const int64_t* ids,
         int16_t* ids_all, int16_t* ids_g, int* my_flags,
         int* counts, int* offsets, int* route_src, int* route_token,
-        int* route_slot, int rank, int e_local, int ranks, int topk,
-        int16_t* const* peer_ids, int* const* peer_flags,
-        int epoch, const int32_t* eplb_meta, int num_logical) {
+        int* route_slot, int16_t* route_owner, int rank, int e_local,
+        int ranks, int topk, int16_t* const* peer_ids,
+        int* const* peer_flags, int epoch, const int32_t* eplb_meta,
+        int num_logical) {
     __shared__ int hist[512];
+    __shared__ int eplb_split[512];
     const int tid = threadIdx.x;
     if (blockIdx.x == 0) {
         if (rows <= 0) {
@@ -1207,9 +1236,50 @@ __global__ void hcu_quantize_route_fp8_kernel(
         }
         hcu_gather_peer_ids(ids_g, peer_ids, peer_flags, rank, ranks,
                             id_count, epoch, tid);
+        const int* split = nullptr;
+        if (eplb_meta != nullptr && num_logical <= 512) {
+            constexpr int kSplitThreshold = 32;
+            for (int e = tid; e < num_logical; e += blockDim.x)
+                eplb_split[e] = 0;
+            __syncthreads();
+            const int total = ranks * id_count;
+            for (int i = tid; i < total; i += blockDim.x) {
+                const int expert = ids_g[i];
+                if (expert < 0 || expert >= num_logical) continue;
+                const uint32_t head = (uint32_t)eplb_meta[expert];
+                if ((int)(head >> 16) > 1)
+                    atomicAdd(&eplb_split[expert], 1);
+            }
+            __syncthreads();
+            for (int e = tid; e < num_logical; e += blockDim.x)
+                eplb_split[e] =
+                    eplb_split[e] > kSplitThreshold ? 1 : 0;
+            __syncthreads();
+            split = eplb_split;
+        }
+        if (route_owner != nullptr) {
+            for (int i = tid; i < id_count; i += blockDim.x) {
+                const int expert = (int)ids[i];
+                int owner = -1;
+                if (expert >= 0) {
+                    if (eplb_meta != nullptr) {
+                        if (expert < num_logical) {
+                            const int phy = hcu_eplb_slot_policy(
+                                eplb_meta, num_logical, expert, i + rank,
+                                split);
+                            owner = phy / e_local;
+                        }
+                    } else {
+                        owner = expert / e_local;
+                    }
+                    if (owner >= ranks) owner = -1;
+                }
+                route_owner[i] = (int16_t)owner;
+            }
+        }
         hcu_build_route_table(ids_g, counts, offsets, route_src, route_token,
                               route_slot, hist, rank, e_local, ranks, rows,
-                              topk, eplb_meta, num_logical, tid);
+                              topk, eplb_meta, num_logical, split, tid);
         return;
     }
     // Quantize blocks: one wave (64 lanes) per row, no shared memory needed.
@@ -1236,8 +1306,8 @@ extern "C" int hcu_quantize_route_fp8(
         const void* ids, void* ids_all, void* ids_g,
         void* my_flags, void* counts, void* offsets,
         void* route_src, void* route_token, void* route_slot,
-        int rank, int e_local, int ranks, int topk, int epoch,
-        void* peer_ids, void* peer_flags,
+        void* route_owner, int rank, int e_local, int ranks, int topk,
+        int epoch, void* peer_ids, void* peer_flags,
         const void* eplb_meta, int num_logical, hipStream_t stream) {
     if (ranks <= 0) return 0;
     if (e_local > 512) return 2;
@@ -1251,9 +1321,9 @@ extern "C" int hcu_quantize_route_fp8(
         rows, hidden, (const int64_t*)ids, (int16_t*)ids_all,
         (int16_t*)ids_g, (int*)my_flags, (int*)counts, (int*)offsets,
         (int*)route_src, (int*)route_token, (int*)route_slot,
-        rank, e_local, ranks, topk, (int16_t* const*)peer_ids,
-        (int* const*)peer_flags, epoch, (const int32_t*)eplb_meta,
-        num_logical);
+        (int16_t*)route_owner, rank, e_local, ranks, topk,
+        (int16_t* const*)peer_ids, (int* const*)peer_flags, epoch,
+        (const int32_t*)eplb_meta, num_logical);
     return (int)hipGetLastError();
 }
 
@@ -1320,6 +1390,7 @@ __global__ void hcu_combine_owners_kernel(const __hip_bfloat16* contrib,
                                           __hip_bfloat16* out, int tokens,
                                           int topk, int hidden, int ranks,
                                           int local_experts, int capacity,
+                                          const int16_t* route_owner,
                                           const int32_t* eplb_meta,
                                           int num_logical, int rank) {
     const int total = tokens * hidden;
@@ -1331,20 +1402,28 @@ __global__ void hcu_combine_owners_kernel(const __hip_bfloat16* contrib,
         const int h = base - t * hidden;
         float acc[8] = {};
         for (int k = 0; k < topk; ++k) {
-            const int expert = ids[t * topk + k];
-            if (expert < 0) continue;
             int owner;
-            if (eplb_meta != nullptr) {
-                // Fused EPLB: the token owner (this rank) is the source, so the
-                // same (token, slot, source) key picks the copy that served it.
-                if (expert >= num_logical) continue;
-                const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
-                                              t * topk + k + rank);
-                owner = phy / local_experts;
+            if (route_owner != nullptr) {
+                // Precomputed once per route by the quantize+route kernel, so
+                // the combine does one int16 load instead of an EPLB lookup
+                // and a division per hidden vector.
+                owner = route_owner[t * topk + k];
+                if (owner < 0) continue;
             } else {
-                owner = expert / local_experts;
+                const int expert = ids[t * topk + k];
+                if (expert < 0) continue;
+                if (eplb_meta != nullptr) {
+                    // Fused EPLB: the token owner (this rank) is the source, so the
+                    // same (token, slot, source) key picks the copy that served it.
+                    if (expert >= num_logical) continue;
+                    const int phy = hcu_eplb_phys(eplb_meta, num_logical, expert,
+                                                  t * topk + k + rank);
+                    owner = phy / local_experts;
+                } else {
+                    owner = expert / local_experts;
+                }
+                if (owner >= ranks) continue;
             }
-            if (owner >= ranks) continue;
             const __hip_bfloat16* p =
                 contrib + (((int64_t)owner * capacity + t) * topk + k) *
                               hidden + h;
@@ -1408,6 +1487,7 @@ extern "C" int hcu_combine_owners(const void* contrib, const void* ids,
                                   const void* weights, void* out, int tokens,
                                   int topk, int hidden, int ranks,
                                   int local_experts, int capacity,
+                                  const void* route_owner,
                                   const void* eplb_meta, int num_logical, int rank,
                                   hipStream_t stream) {
     const int total = tokens * hidden;
@@ -1418,6 +1498,7 @@ extern "C" int hcu_combine_owners(const void* contrib, const void* ids,
         (const __hip_bfloat16*)contrib, (const int16_t*)ids,
         (const float*)weights,
         (__hip_bfloat16*)out, tokens, topk, hidden, ranks, local_experts,
-        capacity, (const int32_t*)eplb_meta, num_logical, rank);
+        capacity, (const int16_t*)route_owner, (const int32_t*)eplb_meta,
+        num_logical, rank);
     return (int)hipGetLastError();
 }

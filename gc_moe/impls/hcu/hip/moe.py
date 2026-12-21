@@ -561,6 +561,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             _pt(sym_buffer._native_route_src),
             _pt(sym_buffer._native_route_token),
             _pt(sym_buffer._native_route_slot),
+            _pt(state.route_owner),
             rank, local_experts, ranks, topk, state.epoch,
             _pt(state.peer_ids),
             _pt(state.peer_flags),
@@ -652,6 +653,7 @@ def _decode_ipc(y, sym_buffer, l1_weights, l2_weights, activation_clamp, stats):
             _pt(sym_buffer.topk_weights),
             _pt(y),
             tokens, topk, hidden, ranks, local_experts, capacity,
+            _pt(state.route_owner) if mxfp4 else ctypes.c_void_p(0),
             eplb_ptr, num_logical, rank, stream),
             'combine')
     if stats is not None:

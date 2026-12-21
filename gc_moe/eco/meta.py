@@ -138,16 +138,108 @@ def validate_eplb_meta(meta: torch.Tensor, num_physical: int, num_logical: int,
     return phy2log
 
 
+def eplb_balanced_bases(phy2log: np.ndarray, num_logical: int,
+                        num_ranks: int) -> np.ndarray:
+    """Pick one primary slot per logical expert balancing active slots per rank.
+
+    ``phy2log`` is in rank-major slot order (rank ``r`` owns slots
+    ``r*S .. (r+1)*S``).  A replicated expert can be served by its primary
+    alone when its route count fits one weight pass; choosing primaries so the
+    per-rank active-slot counts stay balanced keeps that fallback as cheap as
+    the non-replicated placement on the slowest rank.  Returns ``bases[E]``
+    physical slot indices.
+    """
+    phy = np.asarray(phy2log, dtype=np.int64).ravel()
+    logical = int(num_logical)
+    ranks = int(num_ranks)
+    if ranks <= 0 or phy.size == 0 or phy.size % ranks:
+        raise ValueError('placement size must be divisible by ranks')
+    slots = phy.size // ranks
+    copies: list[list[int]] = [[] for _ in range(logical)]
+    for slot, expert in enumerate(phy):
+        e = int(expert)
+        if not 0 <= e < logical:
+            raise ValueError('placement contains an out-of-range logical expert')
+        copies[e].append(slot)
+    active = np.zeros(ranks, dtype=np.int64)
+    bases = np.full(logical, -1, dtype=np.int64)
+    rep_logical: list[int] = []
+    replicated: list[list[int]] = []
+    for e in range(logical):
+        if not copies[e]:
+            raise ValueError(f"logical expert {e} has 0 physical copies")
+        if len(copies[e]) == 1:
+            bases[e] = copies[e][0]
+            active[copies[e][0] // slots] += 1
+        else:
+            rep_logical.append(e)
+            replicated.append(copies[e])
+    # Replicated experts need one primary each.  Find the smallest maximum
+    # active count reachable by assigning each primary to a rank that holds a
+    # copy (Kuhn bipartite matching with per-rank capacity).
+    holder: list[list[int]] = [[] for _ in range(ranks)]
+    owner: list[int] = [-1] * len(replicated)
+    cand = [sorted({s // slots for s in cps}) for cps in replicated]
+
+    def assign(i: int, seen: list[bool], cap: list[int]) -> bool:
+        for r in cand[i]:
+            if seen[r]:
+                continue
+            seen[r] = True
+            if len(holder[r]) < cap[r]:
+                holder[r].append(i)
+                owner[i] = r
+                return True
+            for j in list(holder[r]):
+                if assign(j, seen, cap):
+                    holder[r].remove(j)
+                    holder[r].append(i)
+                    owner[i] = r
+                    return True
+        return False
+
+    start = max(int(active.max()), (logical + ranks - 1) // ranks)
+    for cap_max in range(start, slots + 1):
+        cap = [int(cap_max - active[r]) for r in range(ranks)]
+        if min(cap) < 0:
+            continue
+        for r in range(ranks):
+            holder[r].clear()
+        owner[:] = [-1] * len(replicated)
+        ok = True
+        for i in range(len(replicated)):
+            if not assign(i, [False] * ranks, cap):
+                ok = False
+                break
+        if ok:
+            break
+    else:
+        raise ValueError('cannot balance primary copies across ranks')
+    for i, cps in enumerate(replicated):
+        r = owner[i]
+        bases[rep_logical[i]] = min(s for s in cps if s // slots == r)
+    return bases
+
+
 def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
-                     device: torch.device) -> tuple[list[torch.Tensor], np.ndarray]:
+                     device: torch.device, *,
+                     bases=None) -> tuple[list[torch.Tensor], np.ndarray]:
     """Pack `phy2log` `[layers, P]` into compact `int32` `eplb_meta` tensors `[heads[E] | uint16_slots[P]]`
-    consumed by Role-1 / Role-3 fused `log2phy` lookup."""
+    consumed by Role-1 / Role-3 fused `log2phy` lookup.  ``bases`` optionally
+    picks the primary physical slot (the first copy in each expert's list);
+    the remaining copies keep their ascending slot order."""
     p2l = np.asarray(phy2log_layers, dtype=np.int64)
     if p2l.ndim == 1:
         p2l = p2l[None, :]
     E, P = int(num_logical), int(p2l.shape[1])
+    if bases is not None:
+        base_rows = np.asarray(bases, dtype=np.int64)
+        if base_rows.ndim == 1:
+            base_rows = np.broadcast_to(base_rows, (p2l.shape[0], E))
+        if base_rows.shape != (p2l.shape[0], E):
+            raise ValueError('bases must have shape (layers, num_logical)')
     metas: list[torch.Tensor] = []
-    for row in p2l:
+    for layer, row in enumerate(p2l):
         heads = np.empty(E, dtype=np.uint32)
         flat_slots = np.empty(P + (P & 1), dtype=np.uint16)
         flat_slots[-1] = 0
@@ -157,6 +249,15 @@ def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
             cnt = int(len(cps))
             if cnt <= 0:
                 raise ValueError(f"logical expert {e} has 0 physical copies in phy2log")
+            if bases is not None:
+                base = int(base_rows[layer, e])
+                pos = int(np.sum(cps < base))
+                if pos >= cnt or int(cps[pos]) != base:
+                    raise ValueError(
+                        f"base slot {base} is not a copy of logical expert {e}")
+                if pos:
+                    cps = np.concatenate((cps[pos:pos + 1], cps[:pos],
+                                          cps[pos + 1:]))
             heads[e] = np.uint32(cursor | (cnt << 16))
             flat_slots[cursor:cursor + cnt] = cps
             cursor += cnt

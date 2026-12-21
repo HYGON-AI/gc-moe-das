@@ -158,6 +158,22 @@ Mirrors the PPU structure with our own kernels:
   slower (per-block spinning and per-thread system fences across the scatter
   grid), so the one-block handshake stays separate.
 
+  Fused EPLB (the compact int32 `eplb_meta` logical-to-physical copy table)
+  has almost no fixed overhead on the MXFP4 path after three changes.  Block 0
+  of `quantize_route_fp8` counts global routes per logical expert from the
+  gathered ids and keeps a replicated expert on its primary copy unless that
+  count exceeds 32 routes (about one weight pass); only hot experts split
+  routes over both copies.  The same block precomputes a rank-local int16
+  combine-owner table for every local route (-1 when skipped), so the combine
+  does one int16 load per route instead of an EPLB lookup and integer division
+  per hidden vector.  Finally `hcu_eplb_plan` picks primary copies with
+  `eplb_balanced_bases` so the per-rank active-slot counts stay balanced when
+  replicas stay idle; with the default first-slot base the slowest rank keeps
+  two extra active experts (+4%) under uniform routing.  Measured on four
+  ranks with uniform routing, balanced EPLB overhead is ~3-7 us (0.4-0.9%) at
+  32 and 64 tokens per rank, down from ~30-40 us before.  The non-MXFP4 route
+  build and combine fallback keep the always-split lookup.
+
   A persistent version of the same pipeline (one launch, whole-grid phase
   barriers, the structure of DeepGEMM's `decode_phased`) was implemented and
   measured, and is not kept: 887 us against 446 us for the staged chain at 8
