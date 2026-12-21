@@ -11,14 +11,14 @@ API and share the BF16 activation/top-k staging contract.
 
 | Backend | Engine | Status |
 | --- | --- | --- |
-| `deepgemm` (default) | `deepgemm.mega` W4A8 MegaMoE (HIP, precompiled) | Production, fastest |
-| `native` | Own HIP FP8 MMA kernels + HIP IPC peer buffers | PPU-style reference |
+| `native` (default) | Own HIP FP8 MMA kernels + HIP IPC peer buffers; MXFP4 K32 weights by default | Default |
+| `deepgemm` | `deepgemm.mega` W4A8/W8A8 MegaMoE (HIP, precompiled) | Optional |
 
 Select the backend **before** packing weights and creating the workspace:
 
 ```bash
-export GC_MOE_HCU_BACKEND=deepgemm   # default
-export GC_MOE_HCU_BACKEND=native
+export GC_MOE_HCU_BACKEND=native     # default
+export GC_MOE_HCU_BACKEND=deepgemm   # optional DeepGEMM MegaMoE backend
 ```
 
 The `scripts/run_hcu.sh` runner also accepts `--deepgemm` and `--native`.
@@ -29,7 +29,7 @@ layout error.
 | --- | --- | --- |
 | Package | `gc_moe.hcu_gc` | `gc_moe.ppu_gc` |
 | Implementation | `gc_moe/impls/hcu` | `gc_moe/impls/ppu` |
-| Routed weights | MXFP4 input; DeepGEMM keeps signed INT4/HIPC N32, native requantizes to per-channel FP8 E4M3 | MXFP4 Tensor Cell packets |
+| Routed weights | MXFP4 input; native default keeps MXFP4 K32 block scales (code4 / FP8 opt-in), DeepGEMM keeps signed INT4/HIPC N32 or FP8 | MXFP4 Tensor Cell packets |
 | Activations | BF16 staged; native quantizes to per-token FP8, DeepGEMM to INT8 | MXFP4 or FP8 staged by the caller |
 | Tensor core | Native uses `du_mma` FP8 MMA (16x16x32); DeepGEMM uses its own W4A8 kernel | `ppu.tc02` Tensor Cell MMA |
 | Dispatch/combine | Native: HIP IPC uncached peer buffers; DeepGEMM: its IPC kernel | Sail peer mailboxes |
@@ -504,7 +504,8 @@ bandwidth on this chip; the only way to avoid it is a coarser block scale, which
 is precisely what `GC_MOE_HCU_CODE4=1` does by moving the scale to the output
 channel and making the table constant.
 
-`GC_MOE_HCU_CODE4=1` stores the same stream as per-channel 4-bit codes instead:
+`GC_MOE_HCU_CODE4=1` (optional; native defaults to MXFP4) stores the same
+stream as per-channel 4-bit codes instead:
 one nibble per element holding an E2M1 code point (sign in bit 3) and a single
 scale per output channel, which the epilogue applies.  The block scales are gone,
 so the kernel's lookup table is a constant - no per-fragment shift to fold and no
@@ -520,7 +521,7 @@ That is a pack-time search over a dozen candidates and cuts the weight error
 about 5x at zero cost in the kernel - same codebook, same table, one scale per
 channel either way.
 
-`GC_MOE_HCU_MXFP4=1` keeps the routed weights in their source MXFP4 form
+`GC_MOE_HCU_MXFP4=1` (the native default; set `0` to disable) keeps the routed weights in their source MXFP4 form
 instead of requantising them to FP8: one E2M1 nibble per element plus the
 UE8M0 block scale per 32 K, which halves the weight bytes.  The kernel
 converts at load time; the conversion is exact because a power-of-two block
@@ -575,7 +576,7 @@ target (default `gfx938`).
   `deepgemm.mega.SymmBuffer` accepts `mode="w4a8"`.
 - PyTorch with HIP backend (`torch.version.hip` is set).
 
-Install the gfx938 DeepGEMM wheel for the default backend:
+Install the gfx938 DeepGEMM wheel for the optional `deepgemm` backend:
 
 ```bash
 python -m pip install --force-reinstall --no-deps /path/to/deepgemm-*-gfx938.whl
@@ -633,29 +634,29 @@ numerical equivalence check rather than bit equality.
 ```python
 from gc_moe import (
     get_symm_buffer_for_gc_moe_hcu,
-    hcu_fp8_fp4_gc_moe,
+    hcu_fp4_fp4_gc_moe,
     transform_weights_for_gc_moe_hcu,
 )
 
 # Select first; both the packer and the workspace read this.
-# export GC_MOE_HCU_BACKEND=deepgemm   # or native
+# Default: native MXFP4 K32 (GC_MOE_HCU_BACKEND=native, GC_MOE_HCU_MXFP4=1).
+# export GC_MOE_HCU_BACKEND=deepgemm   # optional
 
 packed_l1, packed_l2 = transform_weights_for_gc_moe_hcu(
     (l1_weight, l1_scale), (l2_weight, l2_scale),
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
 workspace = get_symm_buffer_for_gc_moe_hcu(
     group, num_experts, capacity, topk, hidden, intermediate,
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
-# BF16 staging; the native kernel quantizes to FP8 and the DeepGEMM kernel to
-# INT8 internally.
+# BF16 staging; the native kernel quantizes activations internally.
 workspace.x[:tokens].copy_(x[:tokens])
 workspace.topk_idx[:tokens].copy_(topk_idx[:tokens])
 workspace.topk_weights[:tokens].copy_(topk_weights[:tokens])
 
 out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device='cuda')
-hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
+hcu_fp4_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
                    activation_clamp=10.0, num_tokens_bound=capacity)
 ```
 
@@ -688,8 +689,8 @@ predates W4A8.
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
 prefetch, an expert-major CTA order and the low-register 1Mx2N variant for
 large EP groups.  Route metadata and the owner-side combine no longer touch
-padded ids or the full contribution buffer.  DeepGEMM remains the production
-latency default.  The benchmark excludes the optional expert-statistics gather
+padded ids or the full contribution buffer.  Native MXFP4 is the default
+backend; DeepGEMM is the optional alternative.  The benchmark excludes the optional expert-statistics gather
 (it passes `stats=None`).
 
 DeepGEMM exposes both W4A8 (signed INT4 weights with one FP32 scale per output

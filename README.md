@@ -5,8 +5,9 @@ real-time load balance. This repository centres the **Hygon HCU (gfx938 /
 BW1100)** routed-decode backend: one expert-parallel decode step runs per-token
 activation quantization, a routed dispatch across ranks over HIP IPC peer
 buffers, the W1 / SwiGLU / W2 expert GEMMs and the weighted combine. Two engines
-share the same `gc_moe.hcu_gc` API — a precompiled gfx938 DeepGEMM MegaMoE kernel
-(default) and in-repo HIP kernels JIT-compiled with `hipcc`.
+share the same `gc_moe.hcu_gc` API — in-repo HIP kernels JIT-compiled with
+`hipcc` (default, MXFP4 K32 weights) and a precompiled gfx938 DeepGEMM MegaMoE
+kernel (optional).
 
 The upstream project also ships NVIDIA (SM90 / SM100 / SM103 / SM120) and Sail
 PPU backends. They are unchanged here and only summarised at the end; see
@@ -44,9 +45,9 @@ See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 - Peer-accessible GPUs: the decode path exchanges routed rows and contributions
   through HIP IPC peer buffers, one process per GPU.
 - Python 3.10 or later.
-- For the default backend, a gfx938 DeepGEMM wheel whose
-  `deepgemm.mega.SymmBuffer` accepts `mode="w4a8"` — or an extracted tree passed
-  through `GC_MOE_HCU_DEEPGEMM`. The native backend needs no DeepGEMM.
+- The default `native` backend needs no DeepGEMM. For the optional `deepgemm`
+  backend, a gfx938 DeepGEMM wheel whose `deepgemm.mega.SymmBuffer` accepts
+  `mode="w4a8"` — or an extracted tree passed through `GC_MOE_HCU_DEEPGEMM`.
 - Native kernels need DTK headers with `du_mma.h`/`du_mma.hpp` (the FP8 MMA
   builtins).
 
@@ -138,11 +139,11 @@ cached under `~/.cache/gc_moe/hcu`. Relevant knobs:
 source /opt/dtk/env.sh
 export LD_LIBRARY_PATH=/opt/mpi/lib:${LD_LIBRARY_PATH:-}
 
-# optional: gfx938 DeepGEMM wheel for the default backend
+# optional: gfx938 DeepGEMM wheel only for the optional deepgemm backend
 python -m pip install --force-reinstall --no-deps /path/to/deepgemm-*-gfx938.whl
 
-export GC_MOE_HCU_BACKEND=deepgemm   # default
-export GC_MOE_HCU_BACKEND=native     # in-repo HIP kernels
+export GC_MOE_HCU_BACKEND=native     # default: in-repo HIP kernels, MXFP4 K32
+export GC_MOE_HCU_BACKEND=deepgemm   # optional: DeepGEMM MegaMoE
 ```
 
 Select the backend **before** packing weights and creating the workspace: the
@@ -153,34 +154,34 @@ packer and the workspace both read it, and mixing them raises a layout error.
 ```python
 from gc_moe import (
     get_symm_buffer_for_gc_moe_hcu,
-    hcu_fp8_fp4_gc_moe,
+    hcu_fp4_fp4_gc_moe,
     transform_weights_for_gc_moe_hcu,
 )
 
-# export GC_MOE_HCU_BACKEND=deepgemm   # or native
+# gc-moe defaults: GC_MOE_HCU_BACKEND=native, MXFP4 K32 block-scale weights.
+# Set GC_MOE_HCU_BACKEND=deepgemm for the optional DeepGEMM engine.
 packed_l1, packed_l2 = transform_weights_for_gc_moe_hcu(
     (l1_weight, l1_scale), (l2_weight, l2_scale),
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
 workspace = get_symm_buffer_for_gc_moe_hcu(
     group, num_experts, capacity, topk, hidden, intermediate,
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
-# BF16 staging; the native kernel quantizes to FP8 internally, the DeepGEMM
-# W4A8 kernel to INT8.
+# BF16 staging; native quantizes activations internally.
 workspace.x[:tokens].copy_(x[:tokens])
 workspace.topk_idx[:tokens].copy_(topk_idx[:tokens])
 workspace.topk_weights[:tokens].copy_(topk_weights[:tokens])
 
 out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device='cuda')
-hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
+hcu_fp4_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
                    activation_clamp=10.0, num_tokens_bound=capacity)
 ```
 
-For the 4-bit native path use `routed_precision='fp4_fp4'` and set
-`GC_MOE_HCU_MXFP4=1` (checkpoint K32 block scale) or `GC_MOE_HCU_CODE4=1`
-(per-channel table) before packing. Every rank must call decode in the same
-order with a common `num_tokens_bound`. The native backend uses HIP IPC buffers, device epoch flags
+The native backend defaults to MXFP4 with the checkpoint's K32 block scales;
+`GC_MOE_HCU_MXFP4=0` disables that default and `GC_MOE_HCU_CODE4=1` selects
+the optional per-channel code4 table before packing. Every rank must call decode
+in the same order with a common `num_tokens_bound`. The native backend uses HIP IPC buffers, device epoch flags
 and device-built route tables for publication, dispatch and contribution
 readiness — no host read-back or host barrier on the decode path. Graph capture
 is not supported yet.
@@ -196,22 +197,21 @@ SGLang's HCU MoE layer calls. See [docs/hcu/README.md](docs/hcu/README.md#runnin
 benchmark, and `--w4a4` / `--w4a8` / `--shared` pick the entry point.
 
 ```bash
-# smoke: 8 experts, default DeepGEMM backend
+# smoke: 8 experts, default native MXFP4 backend
+bash scripts/run_hcu.sh test --experts 8 --capacity 64 --tokens 0 1 8 32 64
+
+# same geometry with the optional DeepGEMM backend
 bash scripts/run_hcu.sh test --deepgemm --experts 8 --capacity 64 --tokens 0 1 8 32 64
 
-# same geometry with the native HIP backend
-bash scripts/run_hcu.sh test --native --experts 8 --capacity 64 --tokens 0 1 8 32 64
-
-# production geometry (EP8, 192 experts = 24 per rank), both 4-bit formats
+# production geometry (EP8, 192 experts = 24 per rank), MXFP4 default + code4 opt-in
 bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
-GC_MOE_HCU_MXFP4=1 bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
 GC_MOE_HCU_CODE4=1 bash scripts/run_hcu.sh test --native --experts 192 --capacity 64 --tokens 8 64
 
 # 6 experts per rank (48 total)
 bash scripts/run_hcu.sh test --native --experts 48 --capacity 64 --tokens 8 64
 
 # throughput sweep, 1..64 tokens per rank
-GC_MOE_HCU_CODE4=1 bash scripts/run_hcu.sh bench --native --experts 192 \
+bash scripts/run_hcu.sh bench --native --experts 192 \
     --capacity 64 --tokens $(seq -s ' ' 1 64) --warmup 5 --iters 20
 
 # DeepGEMM W8A8 phased decode for comparison
@@ -219,7 +219,7 @@ GC_MOE_HCU_DG_MODE=w8a8 MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 \
   bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
       --tokens 8 16 32 --warmup 5 --iters 20
 
-# DeepGEMM W4A8 (signed INT4 weights, INT8 activations; default mode)
+# DeepGEMM W4A8 (signed INT4 weights, INT8 activations; default DG mode)
 bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
     --tokens 8 16 32 --warmup 5 --iters 20
 ```
@@ -302,10 +302,10 @@ in [docs/hcu/README.md](docs/hcu/README.md).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `GC_MOE_HCU_BACKEND` | `deepgemm` | Decode engine: `deepgemm` or `native` (`hip` is an alias) |
+| `GC_MOE_HCU_BACKEND` | `native` | Decode engine: `native` or `deepgemm` (`hip` is a native alias) |
 | `GC_MOE_HCU_DEEPGEMM` | unset | Prepend a gfx938 DeepGEMM tree to `PYTHONPATH` |
-| `GC_MOE_HCU_MXFP4` | unset | Native 4-bit path with the checkpoint's K32 block scale |
-| `GC_MOE_HCU_CODE4` | unset | Native 4-bit path with a per-channel constant table |
+| `GC_MOE_HCU_MXFP4` | `1` | Native 4-bit MXFP4 path with the checkpoint's K32 block scales (`0` disables) |
+| `GC_MOE_HCU_CODE4` | unset | Optional native 4-bit per-channel constant-table path (`1` enables) |
 | `GC_MOE_HCU_DG_MODE` | `w4a8` | DeepGEMM operand mode: `w4a8` or `w8a8` |
 | `GC_MOE_HCU_NTILE` | `auto` | Force the native N tile: `auto`, `128` or `64` |
 | `GC_MOE_HCU_MTILE` | `3` | M-tile grouping for the native N128 path (`1` disables MT2/MT3) |
