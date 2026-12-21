@@ -16,6 +16,7 @@ from gc_moe import (
     hcu_fp8_fp4_gc_moe,
     transform_weights_for_gc_moe_hcu,
 )
+from gc_moe.impls.hcu.backend import selected_backend
 from gc_moe.layout.hcu_gc_moe import (
     mxfp4_to_u4_pair,
     dequantize_mxfp4,
@@ -289,28 +290,32 @@ def check(args, group, *, routed_precision, shared):
     x, ids, weights, routed, shared_weights, shared_x = workload(
         rank, ranks, args.capacity, geometry, shared=shared)
 
+    native = selected_backend() == 'native'
+    use_code4 = native and code4_enabled()
+    use_mxfp4 = native and mxfp4_enabled() and not use_code4
     grouped = getattr(args, 'routed_fp8_group', None)
     if grouped:
         if grouped != 128:
             raise ValueError('grouped FP8 routed weights support K128 only')
-        if os.environ.get('GC_MOE_HCU_BACKEND', 'deepgemm') != 'native':
+        if not native:
             raise ValueError('grouped FP8 routed weights need the native backend')
         packed = _grouped_pack(routed, grouped)
+        codes1 = scales1 = codes2 = scales2 = None
+    elif use_code4:
+        packed = pack_hcu_code4_weights(routed[0], routed[1])
+        codes1 = scales1 = codes2 = scales2 = None
+    elif use_mxfp4:
+        # Native default: keep the checkpoint's MXFP4 K32 block scales.
+        packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
         codes1 = scales1 = codes2 = scales2 = None
     else:
         # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        if code4_enabled():
-            packed = pack_hcu_code4_weights(routed[0], routed[1])
-        elif mxfp4_enabled():
-            packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
-        else:
-            packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                              (codes2, scales2),
-                                              capacity=args.capacity)
-    if (local_experts == 1 and not grouped and not mxfp4_enabled()
-            and not code4_enabled()):
+        packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                          (codes2, scales2),
+                                          capacity=args.capacity)
+    if local_experts == 1 and not grouped:
         # Exercise the public transform on the cheap smoke geometry.
         public = transform_weights_for_gc_moe_hcu(*routed)
         if not all(torch.equal(a, b) for left, right in zip(public, packed)
@@ -357,8 +362,8 @@ def check(args, group, *, routed_precision, shared):
             else:
                 expected = reference_routed(
                     tokens, x, ids, weights, codes1, scales1, codes2, scales2,
-            mxfp4=(routed if mxfp4_enabled() else None),
-            code4=(routed if code4_enabled() else None),
+                    mxfp4=(routed if use_mxfp4 else None),
+                    code4=(routed if use_code4 else None),
                     rank=rank, local_experts=local_experts,
                     intermediate=intermediate, clamp=args.clamp)
             if shared:

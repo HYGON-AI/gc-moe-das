@@ -2,9 +2,10 @@
 
 The PPU path consumes Tensor-Cell packets.  On HCU the routed weights keep
 their MXFP4 (E2M1 codes + UE8M0 block scales) representation at the API
-boundary, but the gfx938 kernel consumes signed INT4 with one FP32 scale per
-output channel in the DeepGEMM HIPC N32 layout.  This module performs that
-one-time conversion and exposes the reference-side helpers used by tests.
+boundary.  The default native backend keeps that MXFP4 K32-block-scale format
+and packs it directly for the gfx938 HIP kernels; the optional code4 layout,
+the native FP8 requantization and the DeepGEMM HIPC N32 layouts are packed by
+the alternate helpers in this module.
 """
 
 import os
@@ -177,8 +178,12 @@ def _u4_pair_to_bf16(pair, chunk=4):
 
 
 def mxfp4_enabled() -> bool:
-    """Whether the native backend keeps the routed weights in MXFP4 form."""
-    return os.environ.get('GC_MOE_HCU_MXFP4') == '1'
+    """Whether the native backend keeps the routed weights in MXFP4 form.
+
+    MXFP4 with K32 block scales is the native default; set
+    ``GC_MOE_HCU_MXFP4=0`` to fall back to the legacy per-channel path.
+    """
+    return os.environ.get('GC_MOE_HCU_MXFP4', '1') == '1'
 
 
 def _gate_up_perm(n, gran):
@@ -598,12 +603,17 @@ def pack_fp8_weights_from_u4(l1_pair, l2_pair):
 
 def transform_weights_for_gc_moe_hcu(l1_weights, l2_weights, activation='swiglu',
                                      *, routed_precision=None, routed_fp8=None):
-    """Pack routed MXFP4 weights into the HCU W4A8 HIPC layout.
+    """Pack routed MXFP4 weights for the selected HCU engine.
 
     The routed contract intentionally matches
     :func:`gc_moe.layout.ppu_gc_moe.transform_weights_for_gc_moe_ppu`: each
     input is ``(packed_mxfp4_uint8[E, N, K/2], ue8m0_uint8[E, N, K/32])``.
-    FP8 shared-expert weights are returned unchanged; the HCU shared expert
+    For the default native backend this keeps the checkpoint's K32 block
+    scales in the native MXFP4 layout; ``GC_MOE_HCU_CODE4=1`` selects the
+    optional per-channel code4 layout and ``GC_MOE_HCU_MXFP4=0`` falls back to
+    the legacy u4/FP8 packing.  For the DeepGEMM backend it produces the W4A8
+    HIPC N32 (or W8A8, when ``GC_MOE_HCU_DG_MODE=w8a8``) layout.  FP8
+    shared-expert weights are returned unchanged; the HCU shared expert
     dequantizes them once on the host side.
     """
     if activation != 'swiglu':
@@ -631,6 +641,11 @@ def transform_weights_for_gc_moe_hcu(l1_weights, l2_weights, activation='swiglu'
                 or w1.shape[0] != w2.shape[0] or w2.shape[0] == 0):
             raise ValueError('invalid routed MXFP4 weight shapes')
         check_weight_dimensions(hidden, intermediate)
+        if selected_backend() == 'native':
+            if code4_enabled():
+                return pack_hcu_code4_weights(l1_weights, l2_weights)
+            if mxfp4_enabled():
+                return pack_hcu_weights_from_mxfp4(l1_weights, l2_weights)
         q1, s1 = _mxfp4_pair_to_u4(l1_weights)
         q2, s2 = _mxfp4_pair_to_u4(l2_weights)
         return pack_hcu_weights_from_u4((q1, s1), (q2, s2))

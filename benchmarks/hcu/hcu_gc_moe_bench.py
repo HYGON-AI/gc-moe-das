@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from gc_moe import get_symm_buffer_for_gc_moe_hcu, hcu_fp4_fp4_gc_moe, hcu_fp8_fp4_gc_moe
+from gc_moe.impls.hcu.backend import selected_backend
 from gc_moe.layout.hcu_gc_moe import (code4_enabled, mxfp4_enabled,
                                     mxfp4_to_u4_pair,
                                     pack_hcu_code4_weights,
@@ -59,25 +60,25 @@ def main(*, routed_precision, shared=False):
     x, ids, weights, routed, shared_weights, shared_x = workload(
         rank, ranks, args.capacity, geometry, shared=shared,
         routing=args.routing)
+    native = selected_backend() == 'native'
     grouped = args.routed_fp8_group
     if grouped:
         if grouped != 128:
             raise ValueError('grouped FP8 routed weights support K128 only')
-        if os.environ.get('GC_MOE_HCU_BACKEND', 'deepgemm') != 'native':
+        if not native:
             raise ValueError('grouped FP8 routed weights need the native backend')
         packed = _grouped_pack(routed, grouped)
+    elif native and code4_enabled():
+        packed = pack_hcu_code4_weights(routed[0], routed[1])
+    elif native and mxfp4_enabled():
+        # Native default: keep the checkpoint's MXFP4 K32 block scales.
+        packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
     else:
-        # The u4 pair is also what the accuracy reference consumes.
         codes1, scales1 = mxfp4_to_u4_pair(routed[0])
         codes2, scales2 = mxfp4_to_u4_pair(routed[1])
-        if code4_enabled():
-            packed = pack_hcu_code4_weights(routed[0], routed[1])
-        elif mxfp4_enabled():
-            packed = pack_hcu_weights_from_mxfp4(routed[0], routed[1])
-        else:
-            packed = pack_hcu_weights_from_u4((codes1, scales1),
-                                              (codes2, scales2),
-                                              capacity=args.capacity)
+        packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                          (codes2, scales2),
+                                          capacity=args.capacity)
     workspace = get_symm_buffer_for_gc_moe_hcu(
         group, num_experts, args.capacity, topk, hidden, intermediate,
         num_shared_experts=int(shared), shared_fp8_fp8_ptpc=shared,

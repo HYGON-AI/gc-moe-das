@@ -42,7 +42,16 @@ __device__ __forceinline__ void hcu_n128_group(
         if constexpr (MXFP4) return hcu_chan_scale(w_chan + idx);
         else return w_scale[idx];
     };
-    DUFragment<accumulator, 16, 16, 32, float> acc[KPAR][MTMAX][8]{};
+    // The pipelined MXFP4 schedule interleaves folds with MMAs, so two
+    // consecutive updates of the same accumulator tile are ~80 instructions
+    // apart: both K32 halves of a pair can accumulate into one set, which
+    // frees the whole second accumulator array (32 VGPR, or 64 at MT2).
+#if HCU_BUF_LOAD
+    constexpr int NACC = MXFP4 ? 1 : KPAR;
+#else
+    constexpr int NACC = KPAR;
+#endif
+    DUFragment<accumulator, 16, 16, 32, float> acc[NACC][MTMAX][8]{};
     // K64-pair bases and their per-iteration deltas.  The loop advances the
     // pair index by one, so neither weight nor exponent address needs a
     // multiply inside it.
@@ -69,6 +78,121 @@ __device__ __forceinline__ void hcu_n128_group(
         }
     }
 
+#if HCU_BUF_LOAD
+    if constexpr (MXFP4) {
+        // Software-pipelined MXFP4 K loop.
+        //
+        // Two changes over the shared loop below:
+        //  * the next K iteration's weight, shift and activation loads are
+        //    issued before the wait on the current ones, so HBM latency
+        //    overlaps the fold and the MMAs instead of stalling every step;
+        //  * the eight folds are interleaved with the MMAs they feed: each
+        //    fold (~23 VALU) is followed by the two tiles of the previous
+        //    fragment, so MMA issue gaps carry VALU work and only two fold
+        //    results are live at a time instead of all eight.
+        static_assert(KPAR == 2, "MXFP4 needs KPAR == 2");
+        constexpr bool FULL_M = (MTMAX == 1);
+        const int niter = k_per / KPAR;
+        const int64_t ktpairs = ktiles >> 1;
+        uint4 raw[2][4];
+        uint2 ex[2][2];
+        uint2 ab[2][KPAR][MTMAX];
+        auto load_stage = [&](auto tag, int it) {
+            constexpr int B = decltype(tag)::value;
+            const int i = it * KPAR;
+#pragma unroll
+            for (int j = 0; j < KPAR; ++j) {
+                const int kt = k0 + i + j;
+#pragma unroll
+                for (int m = 0; m < MTMAX; ++m) {
+                    if (FULL_M || m < nm) {
+                        int row = row00 + m * 16 + frag_row;
+                        if (row >= end) row = end - 1;
+                        const uint32_t aoff = (uint32_t)(
+                            (int64_t)row * K + kt * 32 + frag_col);
+                        hcu_buf_load8(ab[B][j][m], res_a, aoff);
+                    }
+                }
+            }
+            const uint32_t ktp = (uint32_t)((k0 + i) >> 1);
+            const uint32_t xoff =
+                (uint32_t)(g * 2 * 128) + (uint32_t)(lane & 15) * 8 +
+                ktp * (uint32_t)((N >> 6) * 128);
+            hcu_buf_load8(ex[B][0], res_c, xoff);
+            hcu_buf_load8(ex[B][1], res_c, xoff + 128);
+            const uint32_t boff = (uint32_t)(g * 4 * ktpairs * 1024) +
+                                  ktp * 1024 + (uint32_t)lane * 16;
+            const uint32_t bstride = (uint32_t)(ktpairs * 1024);
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                hcu_buf_load16(raw[B][s], res_b, boff + s * bstride);
+        };
+        auto fold = [&](auto tag, int j, int s) -> uint4 {
+            constexpr int B = decltype(tag)::value;
+            const uint4 w4 = raw[B][s];
+            const uint2 w2 = (j == 0) ? make_uint2(w4.x, w4.y)
+                                      : make_uint2(w4.z, w4.w);
+            const unsigned word =
+                (j == 0) ? ex[B][s >> 1].x : ex[B][s >> 1].y;
+            return hcu_fp4x16_to_fp8x16(w2, word >> (16 * (s & 1)));
+        };
+        auto mma_tiles = [&](auto tag, int j, int s, const uint4& bv) {
+            constexpr int B = decltype(tag)::value;
+#pragma unroll
+            for (int m = 0; m < MTMAX; ++m) {
+                if (FULL_M || m < nm) {
+                    DUFragment<matrix_a, 16, 16, 32, __hip_fp8_e4m3,
+                               row_major> af;
+                    *reinterpret_cast<uint2*>(af.x) = ab[B][j][m];
+                    const uint2 bf[2] = {make_uint2(bv.x, bv.y),
+                                         make_uint2(bv.z, bv.w)};
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        DUFragment<matrix_b, 16, 16, 32,
+                                   typename hcu_b_fragment<true>::type,
+                                   col_major> bfr;
+                        *reinterpret_cast<uint2*>(bfr.x) = bf[t];
+                        const int tile = s * 2 + t;
+                        const auto old = acc[0][m][tile];
+                        du_mma_sync(acc[0][m][tile], af, bfr, old);
+                    }
+                }
+            }
+        };
+        auto compute = [&](auto tag) {
+            uint4 bprev = fold(tag, 0, 0);
+            int pj = 0;
+            int ps = 0;
+#pragma unroll
+            for (int k = 1; k < KPAR * 4; ++k) {
+                const int j = k >> 2;
+                const int s = k & 3;
+                const uint4 bnext = fold(tag, j, s);
+                mma_tiles(tag, pj, ps, bprev);
+                bprev = bnext;
+                pj = j;
+                ps = s;
+            }
+            mma_tiles(tag, pj, ps, bprev);
+        };
+        // One loop with the odd tail predicated inside: separate tail blocks
+        // made the register allocator copy the accumulators into fresh
+        // registers at the merge, which pushed the kernel's VGPR peak well
+        // above what the loop itself needs.
+        load_stage(hcu_buf_idx<0>{}, 0);
+        for (int it = 0; it < niter; it += 2) {
+            hcu_buf_wait_all();
+            if (it + 1 < niter) load_stage(hcu_buf_idx<1>{}, it + 1);
+            compute(hcu_buf_idx<0>{});
+            if (it + 1 < niter) {
+                hcu_buf_wait_all();
+                if (it + 2 < niter) load_stage(hcu_buf_idx<0>{}, it + 2);
+                compute(hcu_buf_idx<1>{});
+            }
+        }
+    } else
+#endif
+    {
     for (int i = 0; i < k_per; i += KPAR) {
         uint4 b[KPAR][4];
         uint2 a[KPAR][MTMAX];
@@ -259,9 +383,10 @@ __device__ __forceinline__ void hcu_n128_group(
 #pragma unroll
         for (int m = 0; m < MTMAX; ++m) apm[m] += KPAR * 32;
     }
+    }
 
 #pragma unroll
-    for (int j = 1; j < KPAR; ++j) {
+    for (int j = 1; j < NACC; ++j) {
 #pragma unroll
         for (int m = 0; m < MTMAX; ++m) {
 #pragma unroll
