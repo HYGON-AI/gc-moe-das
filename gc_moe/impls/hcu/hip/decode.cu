@@ -809,6 +809,7 @@ extern "C" int hcu_fp8_gemm(const void* x, const void* x_scale, const void* w,
 #include "gemm_n32_sk.cuh"
 #include "gemm_n64.cuh"
 #include "gemm_n128.cuh"
+#include "gemm_matload.cuh"
 #include "gemm_n128_mt3i.cuh"
 
 extern "C" int hcu_gemm_l1(const void* x, const void* x_scale, const void* w,

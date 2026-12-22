@@ -183,13 +183,29 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
             # 16 rows MT2 pays; below the crossover N64 (L1) and N128 (L2)
             # are the best single-M schedules.
             mt2_ok = mx_n128 and mtile != '1'
-            if mt2_ok and routes >= local_experts * 8:
+            # Matrix-load kernels stage A through LDS and beat the register
+            # path once an expert holds ~24 rows (L1 116 vs 125 us, L2 71 vs
+            # 86 us per expert at 24 rows, E=6); below that the register
+            # schedules stay ahead.
+            matload = (mx_n128 and ntile_env != '64'
+                       and os.environ.get('GC_MOE_HCU_MATLOAD', '1') != '0'
+                       and routes >= local_experts * 24)
+            matload128 = matload and routes > local_experts * 64
+            if matload128:
+                l1_gemm = lib.hcu_gemm_l1_n128_matload128_mxfp4
+            elif matload:
+                l1_gemm = lib.hcu_gemm_l1_n128_matload_mxfp4
+            elif mt2_ok and routes >= local_experts * 8:
                 l1_gemm = getattr(lib, 'hcu_gemm_l1_n128_mt2' + sfx)
             elif mx_n128 and routes >= local_experts * 7:
                 l1_gemm = getattr(lib, 'hcu_gemm_l1_n128' + sfx)
             else:
                 l1_gemm = getattr(lib, 'hcu_gemm_l1_n64' + sfx)
-            if mt2_ok and routes >= local_experts * 9:
+            if matload128:
+                l2_gemm = lib.hcu_gemm_l2_n128_matload128_mxfp4
+            elif matload:
+                l2_gemm = lib.hcu_gemm_l2_n128_matload_mxfp4
+            elif mt2_ok and routes >= local_experts * 9:
                 l2_gemm = getattr(lib, 'hcu_gemm_l2_n128_mt2' + sfx)
             elif mx_n128:
                 l2_gemm = getattr(lib, 'hcu_gemm_l2_n128' + sfx)
@@ -198,6 +214,12 @@ def _run_experts_from_fp8(sym_buffer, l1_weights, l2_weights, activation_clamp,
         elif mx_n128 and dense_rows and mtile != '1':
             l1_gemm = getattr(lib, 'hcu_gemm_l1_n128_mt2' + sfx)
             l2_gemm = getattr(lib, 'hcu_gemm_l2_n128_mt2' + sfx)
+            if mxfp4 and os.environ.get('GC_MOE_HCU_MATLOAD', '1') != '0':
+                l1_gemm = lib.hcu_gemm_l1_n128_matload_mxfp4
+                l2_gemm = lib.hcu_gemm_l2_n128_matload_mxfp4
+                if routes is not None and routes > local_experts * 64:
+                    l1_gemm = lib.hcu_gemm_l1_n128_matload128_mxfp4
+                    l2_gemm = lib.hcu_gemm_l2_n128_matload128_mxfp4
         elif mx_n128 and hot_rows:
             l1_gemm = getattr(lib, 'hcu_gemm_l1_n128' + sfx)
             l2_gemm = getattr(lib, 'hcu_gemm_l2_n128' + sfx)
