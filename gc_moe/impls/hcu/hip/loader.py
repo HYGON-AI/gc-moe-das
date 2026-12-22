@@ -132,6 +132,14 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.hcu_gemm_l2_n128_mt2_mxfp4.argtypes = list(
         library.hcu_gemm_l2_n128_mxfp4.argtypes)
     library.hcu_gemm_l2_n128_mt2_mxfp4.restype = ctypes.c_int
+    for _name in ("hcu_gemm_l1_n128_matload_mxfp4",
+                  "hcu_gemm_l2_n128_matload_mxfp4",
+                  "hcu_gemm_l1_n128_matload128_mxfp4",
+                  "hcu_gemm_l2_n128_matload128_mxfp4"):
+        _t = (library.hcu_gemm_l1_n128_mxfp4.argtypes
+              if "_l1_" in _name else library.hcu_gemm_l2_n128_mxfp4.argtypes)
+        getattr(library, _name).argtypes = list(_t)
+        getattr(library, _name).restype = ctypes.c_int
     library.hcu_gemm_l1_n64.argtypes = list(
         library.hcu_gemm_l1_lds.argtypes)
     library.hcu_gemm_l1_n64.restype = ctypes.c_int

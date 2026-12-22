@@ -567,6 +567,27 @@ The library is compiled at first use with `hipcc` from
 `GC_MOE_HIPCC` overrides the compiler and `GC_MOE_HCU_ARCH` overrides the
 target (default `gfx938`).
 
+### Matrix-load A staging (`gemm_matload.cuh`)
+
+For experts with many routed rows the N128 kernel stages A through LDS with the
+gfx938 matrix-load units instead of register loads: `matrix_load_128x16_b8`
+pulls a 16-row x 128-byte slice of the quantized activation from global memory
+directly into a double-buffered 4 KB-aligned LDS slab (two 64-byte K halves per
+stage), and `ds_read_matrix_trans_format` feeds the MMA fragments from there.
+On gfx938 the `s_mov_b32 m0` that sets the descriptor address must be followed by
+`s_nop 4` before `ds_read_matrix_trans_format`; without the gap the read uses
+the previous `m0` value and the results are wrong and non-deterministic.
+
+The kernel is emitted for two M tile heights: `ROWS=64` (selected from 24 routed
+rows per expert, up to 64) and `ROWS=128` (selected above 64 rows, where a
+single weight pass covers the whole expert). Kernel-level L1/L2 (E=6,
+H=5120, I=2304, one rank): at 64 rows 121/70 us (`ROWS=64`) against 218/125 us
+for the pipelined register MT2 kernel; at 128 rows 192/127 us (`ROWS=128`) and
+235/134 us (`ROWS=64`) against 426/246 us. End to end on four ranks, 24 experts,
+128 tokens per rank, native MXFP4 drops from 928 us (`GC_MOE_HCU_MATLOAD=0`) to
+645 us, level with DeepGEMM W4A8 (650 us). Set `GC_MOE_HCU_MATLOAD=0` to disable
+the matrix-load schedule.
+
 ## Requirements
 
 - Hygon BW1100 (gfx938) with DTK/ROCm, `hipcc`, and `rocm-smi` visible.
