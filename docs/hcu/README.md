@@ -128,24 +128,51 @@ Mirrors the PPU structure with our own kernels:
   pull the routed rows.  Contributions live in a bf16 `contrib` buffer, which
   is exact because the per-route down output is bf16 as well.
 - `moe.py`: route construction, local expert launch, scatter and combine.
-  One decode is eight HIP kernels:
-  `quantize_rows_fp8_ids` (input FP8 + id staging), `route_build` (activation
-  flag, peer id gather, route table), `dispatch_rows_fp8` (routed row pull),
-  the L1 GEMM, `quantize_routes_fp8` (SwiGLU + FP8), the L2 GEMM, `wait_done`
-  and `combine_owners`, plus `scatter_contrib` whenever the L2 schedule has no
-  scatter epilogue of its own.
-  Three per-rank epoch flags carry readiness instead of a single barrier:
+  For MXFP4 routed weights one decode is eight HIP kernels:
+  `quantize_route_fp8` (input FP8 + id staging + route table in one launch),
+  `dispatch_rows_fp8` (routed row pull), the L1 GEMM, `quantize_routes_fp8`
+  (SwiGLU + FP8), the L2 GEMM, `scatter_contrib` (unless the L2 schedule has
+  a scatter epilogue), `wait_done` and `combine_owners`.  Other routed formats
+  keep the separate `quantize_rows_fp8_ids` and `route_build` kernels, and pay
+  one extra launch.
+  Four per-rank epoch slots carry readiness instead of a single barrier:
   `flags[0]` the int16 id table (published by block 0 of the quantize kernel,
   so the exchange overlaps with the quantization), `flags[2]` the local FP8
-  activations (published by `route_build`, which is enqueued after the
-  quantization) and `flags[1]` the scattered contributions.  The dispatch
-  waits on `flags[2]` of the single source each row comes from, so a slow rank
-  delays only its own rows rather than the whole step.  Route counting, prefix
-  offsets and route construction run in one block on the device.  Combine
-  reads only the owning rank's contribution for each route, which removes the
-  per-call zeroing of the full contribution buffer.  The decode path has no
-  host barrier, no `torch.cuda.synchronize`, no device-to-host copy and no
-  RCCL metadata exchange.
+  activations (published by `route_build` on the non-MXFP4 path, or by the
+  last quantize block of `quantize_route_fp8` after a system-scope fence),
+  `flags[1]` the scattered contributions and `flags[3]` the block completion
+  counter reset by the last quantize block.  The dispatch waits on `flags[2]`
+  of the single source each row comes from, so a slow rank delays only its own
+  rows rather than the whole step.  Route counting, prefix offsets and route
+  construction run in one block on the device.  Combine reads only the owning
+  rank's contribution for each route, which removes the per-call zeroing of
+  the full contribution buffer.  The decode path has no host barrier, no
+  `torch.cuda.synchronize`, no device-to-host copy and no RCCL metadata
+  exchange.
+
+  The MXFP4 quantize+route fusion overlaps the route build with the row
+  quantization and removes one launch (1-5% faster end to end from 8 to 128
+  tokens).  Fusing the dispatch into the L1 GEMM was measured slower because
+  peer activation reads and per-source waits enter the GEMM critical path;
+  fusing `wait_done` into `combine_owners` or into the scatter tail was also
+  slower (per-block spinning and per-thread system fences across the scatter
+  grid), so the one-block handshake stays separate.
+
+  Fused EPLB (the compact int32 `eplb_meta` logical-to-physical copy table)
+  has almost no fixed overhead on the MXFP4 path after three changes.  Block 0
+  of `quantize_route_fp8` counts global routes per logical expert from the
+  gathered ids and keeps a replicated expert on its primary copy unless that
+  count exceeds 32 routes (about one weight pass); only hot experts split
+  routes over both copies.  The same block precomputes a rank-local int16
+  combine-owner table for every local route (-1 when skipped), so the combine
+  does one int16 load per route instead of an EPLB lookup and integer division
+  per hidden vector.  Finally `hcu_eplb_plan` picks primary copies with
+  `eplb_balanced_bases` so the per-rank active-slot counts stay balanced when
+  replicas stay idle; with the default first-slot base the slowest rank keeps
+  two extra active experts (+4%) under uniform routing.  Measured on four
+  ranks with uniform routing, balanced EPLB overhead is ~3-7 us (0.4-0.9%) at
+  32 and 64 tokens per rank, down from ~30-40 us before.  The non-MXFP4 route
+  build and combine fallback keep the always-split lookup.
 
   A persistent version of the same pipeline (one launch, whole-grid phase
   barriers, the structure of DeepGEMM's `decode_phased`) was implemented and

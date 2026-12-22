@@ -296,13 +296,21 @@ def _eplb_expected_stats(meta, num_logical, topk, ranks, rank, local,
     """Per-physical-slot route counts for this rank, same lookup as the kernel.
 
     Every rank's tokens can land on this rank's slots, so all sources are
-    counted with the (token, slot, source rank) key the kernels use.
+    counted with the (token, slot, source rank) key the kernels use.  A
+    replicated expert is only split across its copies when its global route
+    count exceeds the kernel's single-pass threshold.
     """
     words = meta.detach().cpu().numpy().astype(np.uint32)
     counts = np.zeros(local, dtype=np.int64)
     low, high = rank * local, (rank + 1) * local
-    for source, ids in enumerate(gathered_ids):
-        flat = ids[:tokens].reshape(-1).cpu().numpy()
+    flats = [ids[:tokens].reshape(-1).cpu().numpy()
+             for ids in gathered_ids]
+    global_counts = np.zeros(num_logical, dtype=np.int64)
+    for flat in flats:
+        valid = (flat >= 0) & (flat < num_logical)
+        global_counts += np.bincount(flat[valid].astype(np.int64),
+                                     minlength=num_logical)
+    for source, flat in enumerate(flats):
         for i, value in enumerate(flat):
             expert = int(value)
             if expert < 0 or expert >= num_logical:
@@ -310,7 +318,10 @@ def _eplb_expected_stats(meta, num_logical, topk, ranks, rank, local,
             token, slot = divmod(i, topk)
             head = int(words[expert])
             cnt, base = head >> 16, head & 0xffff
-            idx = base + (token * topk + slot + source) % cnt
+            off = 0
+            if cnt > 1 and global_counts[expert] > 32:
+                off = (token * topk + slot + source) % cnt
+            idx = base + off
             word = int(words[num_logical + (idx >> 1)])
             phy = (word >> ((idx & 1) * 16)) & 0xffff
             if low <= phy < high:

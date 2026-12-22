@@ -8,7 +8,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from ..eco.meta import build_eplb_metas, eco_rebalance_place, validate_eco_geometry
+from ..eco.meta import (build_eplb_metas, eco_rebalance_place,
+                        eplb_balanced_bases, validate_eco_geometry)
 from ..impls.hcu import mega
 from ..layout.hcu_gc_moe import check_tensor
 from ..runtime.hcu_gc_moe import HCUGCSymmBuffer
@@ -50,7 +51,8 @@ def hcu_eplb_plan(weights, num_logical_experts, num_physical_experts,
         raise ValueError(f'expected {logical} per-expert weights, got {loads.size}')
     phy2log = eco_rebalance_place(loads, ranks, physical, ranks_per_node,
                                   max_copies=copies)
-    metas, _ = build_eplb_metas(phy2log[None, :], logical, device)
+    bases = eplb_balanced_bases(phy2log, logical, ranks)
+    metas, _ = build_eplb_metas(phy2log[None, :], logical, device, bases=bases)
     return phy2log, metas[0]
 
 

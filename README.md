@@ -219,7 +219,7 @@ GC_MOE_HCU_DG_MODE=w8a8 MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 \
   bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
       --tokens 8 16 32 --warmup 5 --iters 20
 
-# DeepGEMM W4A8 (signed INT4 weights, INT8 activations; default DG mode)
+# DeepGEMM W4A8 (signed INT4 weights, INT8 activations; default mode)
 bash scripts/run_hcu.sh bench --deepgemm --experts 192 --capacity 64 \
     --tokens 8 16 32 --warmup 5 --iters 20
 ```
