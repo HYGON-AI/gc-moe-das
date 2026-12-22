@@ -2,10 +2,11 @@
 
 Two compute backends share this workspace contract:
 
-* ``deepgemm`` (default) owns the peer-visible buffer and launches the
-  DeepGEMM MegaMoE W4A8 kernel.
-* ``native`` runs the PPU-style dispatch -> local expert -> combine path with
-  the HIP kernels compiled from ``impls/hcu/hip/decode.cu``.
+* ``native`` (default) runs the PPU-style dispatch -> local expert -> combine
+  path with the HIP kernels compiled from ``impls/hcu/hip/decode.cu`` and
+  MXFP4 K32-block-scale weights by default.
+* ``deepgemm`` owns the peer-visible buffer and launches the DeepGEMM MegaMoE
+  kernel.
 
 The backend is selected with ``GC_MOE_HCU_BACKEND`` before weights are packed
 and before the workspace is created.

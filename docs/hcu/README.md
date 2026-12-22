@@ -11,14 +11,14 @@ API and share the BF16 activation/top-k staging contract.
 
 | Backend | Engine | Status |
 | --- | --- | --- |
-| `deepgemm` (default) | `deepgemm.mega` W4A8 MegaMoE (HIP, precompiled) | Production, fastest |
-| `native` | Own HIP FP8 MMA kernels + HIP IPC peer buffers | PPU-style reference |
+| `native` (default) | Own HIP FP8 MMA kernels + HIP IPC peer buffers; MXFP4 K32 weights by default | Default |
+| `deepgemm` | `deepgemm.mega` W4A8/W8A8 MegaMoE (HIP, precompiled) | Optional |
 
 Select the backend **before** packing weights and creating the workspace:
 
 ```bash
-export GC_MOE_HCU_BACKEND=deepgemm   # default
-export GC_MOE_HCU_BACKEND=native
+export GC_MOE_HCU_BACKEND=native     # default
+export GC_MOE_HCU_BACKEND=deepgemm   # optional DeepGEMM MegaMoE backend
 ```
 
 The `scripts/run_hcu.sh` runner also accepts `--deepgemm` and `--native`.
@@ -29,7 +29,7 @@ layout error.
 | --- | --- | --- |
 | Package | `gc_moe.hcu_gc` | `gc_moe.ppu_gc` |
 | Implementation | `gc_moe/impls/hcu` | `gc_moe/impls/ppu` |
-| Routed weights | MXFP4 input; DeepGEMM keeps signed INT4/HIPC N32, native requantizes to per-channel FP8 E4M3 | MXFP4 Tensor Cell packets |
+| Routed weights | MXFP4 input; native default keeps MXFP4 K32 block scales (code4 / FP8 opt-in), DeepGEMM keeps signed INT4/HIPC N32 or FP8 | MXFP4 Tensor Cell packets |
 | Activations | BF16 staged; native quantizes to per-token FP8, DeepGEMM to INT8 | MXFP4 or FP8 staged by the caller |
 | Tensor core | Native uses `du_mma` FP8 MMA (16x16x32); DeepGEMM uses its own W4A8 kernel | `ppu.tc02` Tensor Cell MMA |
 | Dispatch/combine | Native: HIP IPC uncached peer buffers; DeepGEMM: its IPC kernel | Sail peer mailboxes |
@@ -257,11 +257,14 @@ epilogue.  The per-channel-4-bit format keeps fp32 there: its scale is `amax / k
 chosen to minimise the requantisation error, i.e. a general float, and rounding
 it to bf16 or an exponent byte would undo that choice.
 
-A full sweep of the three schedules at every routed row count confirms the
-ladder above is already the best one for this format: L1 N64 below twelve rows
-(252.8 vs 255.7 us at eight), N128 from twelve (260.0 vs 277.7 at twelve), MT2
-from twenty (335.9 vs 512.2 at twenty), and L2 N128 throughout (134.9 vs 157.4
-at two).  So the remaining gap is inside the fold, not in the schedule.
+With the software-pipelined MXFP4 kernels the schedule sweep moves (slowest
+rank, dsv4.1-flash-192 with 24 local experts, tokens 20/28/32/36/48/64):
+L1 N64 below ~7 routed rows per expert (225.8 vs 227.1 us at 20 tokens), N128
+in the 7..8 band (229.2 vs 232.2 at 28), MT2 from 8 rows (239.2 vs 245.0 at
+32, 250.4 vs 280.5 at 48, 273.2 vs 369.9 at 64); L2 N128 below 9 rows
+(132.9 vs 137.2 at 32), MT2 from 9 (136.8 vs 141.0 at 36, 145.7 vs 154.5 at
+48, 166.1 vs 206.4 at 64).  So the remaining gap is inside the fold, not in
+the schedule.
 
 ## Why the fold cannot be made cheaper
 
@@ -429,11 +432,15 @@ CTAs, 65536 registers per CU):
 
 | schedule | VGPR | CTAs/CU |
 | --- | --- | --- |
-| N128 single-M L1 (MXFP4) | 130 | 1 |
-| N128 single-M L2 (MXFP4) | 122 | **2** |
-| N128 MT2 L1/L2 (MXFP4) | 193 / 188 | 1 |
-| N64 L1/L2 (MXFP4) | 81 / 80 | **3** |
+| N128 single-M L1 (MXFP4) | 124 | **2** |
+| N128 single-M L2 (MXFP4) | 115 | **2** |
+| N128 MT2 L1/L2 (MXFP4) | 162 / 156 | 1 |
+| N64 L1/L2 (MXFP4) | 81 / 78 | **3** |
 | N128 single-M L1/L2 (code4) | 146 / 143 | 1 |
+
+(The MXFP4 rows are after the software-pipelined rewrite and merged
+accumulators below; the A/B table underneath was measured on the earlier
+single-buffer kernel.)
 
 The L1 single-M kernel is two registers above the two-CTA limit, so the occupancy
 target was made a template parameter and set to two for the single-M
@@ -451,6 +458,25 @@ So doubling the resident CTAs of the K32 fold kernel changes nothing measurable
 also why moving the shift load into shared memory could not help.  And code4's
 146 VGPR is load-bearing - squeezing it to 128 spills 68-72 bytes per thread and
 costs a fifth of the kernel.  Both are reverted; the schedules stay as they were.
+
+### MXFP4 software pipeline and merged KPAR accumulators
+
+The MXFP4 N64/N128 loops software-pipeline the K steps: the next step's
+weight, shift and activation loads are issued before the wait on the current
+ones, and the eight folds are interleaved with the MMAs they feed (only two
+fold results live instead of all eight).  The wait is a bare
+`s_waitcnt vmcnt(0)`: the old `v_mov_b32` token operand lets the register
+allocator copy the still-in-flight load register before the wait, which reads
+stale data whenever the copy is not coalesced.  The odd tail is predicated
+inside the loop so the merge blocks stop copying the accumulators, and the two
+K32 halves of a pair accumulate into one set (the interleave leaves ~80
+instructions between updates of the same tile).  VGPR falls to 124/115
+(N128 single-M L1/L2), 81/78 (N64) and 162/156 (MT2), restoring two/three
+CTAs per CU.  Kernel-level L1/L2 times on the slowest rank at 8/16/32/64
+tokens are 219.7/120.0, 222.5/121.6, 249.0/132.8 and 371.1/206.5 us for the
+single-M schedules; the retuned ladder selects MT2 from 8 (L1) / 9 (L2) rows
+per expert, bringing the 8-rank step to 425/429/459/545 us at 8/16/32/64
+tokens.
 
 
 Experiments that were tried and rejected, so they are not repeated:
@@ -478,7 +504,8 @@ bandwidth on this chip; the only way to avoid it is a coarser block scale, which
 is precisely what `GC_MOE_HCU_CODE4=1` does by moving the scale to the output
 channel and making the table constant.
 
-`GC_MOE_HCU_CODE4=1` stores the same stream as per-channel 4-bit codes instead:
+`GC_MOE_HCU_CODE4=1` (optional; native defaults to MXFP4) stores the same
+stream as per-channel 4-bit codes instead:
 one nibble per element holding an E2M1 code point (sign in bit 3) and a single
 scale per output channel, which the epilogue applies.  The block scales are gone,
 so the kernel's lookup table is a constant - no per-fragment shift to fold and no
@@ -494,7 +521,7 @@ That is a pack-time search over a dozen candidates and cuts the weight error
 about 5x at zero cost in the kernel - same codebook, same table, one scale per
 channel either way.
 
-`GC_MOE_HCU_MXFP4=1` keeps the routed weights in their source MXFP4 form
+`GC_MOE_HCU_MXFP4=1` (the native default; set `0` to disable) keeps the routed weights in their source MXFP4 form
 instead of requantising them to FP8: one E2M1 nibble per element plus the
 UE8M0 block scale per 32 K, which halves the weight bytes.  The kernel
 converts at load time; the conversion is exact because a power-of-two block
@@ -505,8 +532,9 @@ A lane loads 16 nibble bytes per (N32, K64) block, covering two
 consecutive K32 slices, so the weight request count per K iteration is the
 same as FP8 and only the bytes halve.  The tile ladder differs from FP8
 because the kernels end up conversion-bound rather than bandwidth-bound: L2
-takes N128 from the first routed row, L1 needs about twelve rows per expert,
-and both switch to the MT2 schedule at twenty, where one converted weight
+takes N128 from the first routed row, L1 takes N64 below 7 routed rows per
+expert (N128 in the narrow band above), and both switch to the MT2 schedule
+from 8 (L1) / 9 (L2) routed rows per expert, where one converted weight
 fragment feeds two M tiles and the conversion count halves.
 
 ### Running the routed experts from SGLang
@@ -548,7 +576,7 @@ target (default `gfx938`).
   `deepgemm.mega.SymmBuffer` accepts `mode="w4a8"`.
 - PyTorch with HIP backend (`torch.version.hip` is set).
 
-Install the gfx938 DeepGEMM wheel for the default backend:
+Install the gfx938 DeepGEMM wheel for the optional `deepgemm` backend:
 
 ```bash
 python -m pip install --force-reinstall --no-deps /path/to/deepgemm-*-gfx938.whl
@@ -606,29 +634,29 @@ numerical equivalence check rather than bit equality.
 ```python
 from gc_moe import (
     get_symm_buffer_for_gc_moe_hcu,
-    hcu_fp8_fp4_gc_moe,
+    hcu_fp4_fp4_gc_moe,
     transform_weights_for_gc_moe_hcu,
 )
 
 # Select first; both the packer and the workspace read this.
-# export GC_MOE_HCU_BACKEND=deepgemm   # or native
+# Default: native MXFP4 K32 (GC_MOE_HCU_BACKEND=native, GC_MOE_HCU_MXFP4=1).
+# export GC_MOE_HCU_BACKEND=deepgemm   # optional
 
 packed_l1, packed_l2 = transform_weights_for_gc_moe_hcu(
     (l1_weight, l1_scale), (l2_weight, l2_scale),
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
 workspace = get_symm_buffer_for_gc_moe_hcu(
     group, num_experts, capacity, topk, hidden, intermediate,
-    routed_precision='fp8_fp4')
+    routed_precision='fp4_fp4')
 
-# BF16 staging; the native kernel quantizes to FP8 and the DeepGEMM kernel to
-# INT8 internally.
+# BF16 staging; the native kernel quantizes activations internally.
 workspace.x[:tokens].copy_(x[:tokens])
 workspace.topk_idx[:tokens].copy_(topk_idx[:tokens])
 workspace.topk_weights[:tokens].copy_(topk_weights[:tokens])
 
 out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device='cuda')
-hcu_fp8_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
+hcu_fp4_fp4_gc_moe(out, packed_l1, packed_l2, workspace,
                    activation_clamp=10.0, num_tokens_bound=capacity)
 ```
 
@@ -649,6 +677,8 @@ predates W4A8.
 | --- | --- | --- |
 | DeepGEMM | 384-expert EP8 accuracy | 8/8 ranks at 0/1/8/32/64 tokens; cosine 0.9965-0.9992; max_abs <= 5.6e-3 |
 | DeepGEMM | 384-expert latency | 320 / 845 / 1137 / 1239 us at 1 / 8 / 32 / 64 tokens |
+| DeepGEMM W4A8 | 192-expert EP8 accuracy | 8/8 ranks at 8/64 tokens; cosine 0.99977-0.99978; max_abs <= 7.3e-4 |
+| DeepGEMM W4A8 | 192-expert latency | 630 / 629 / 629 / 624 us at 8 / 16 / 32 / 64 tokens (unified flow) |
 | Native FP8+IPC | 384-expert EP8 accuracy | 8/8 ranks; cosine 0.9986-0.9987; max_abs <= 1.5e-3 |
 | Native FP8+IPC | Fused BF16 shared expert, 8 experts | 8/8 ranks; cosine >= 0.99932 |
 | Native FP8+IPC | 8-expert latency | 0.28 / 0.32 / 0.84 / 1.61 ms at 1 / 8 / 32 / 64 tokens |
@@ -659,14 +689,18 @@ predates W4A8.
 The native FP8 GEMM now streams tiled 16x32 FP8 weights with double-buffered K
 prefetch, an expert-major CTA order and the low-register 1Mx2N variant for
 large EP groups.  Route metadata and the owner-side combine no longer touch
-padded ids or the full contribution buffer.  DeepGEMM remains the production
-latency default.  The benchmark excludes the optional expert-statistics gather
+padded ids or the full contribution buffer.  Native MXFP4 is the default
+backend; DeepGEMM is the optional alternative.  The benchmark excludes the optional expert-statistics gather
 (it passes `stats=None`).
 
-DeepGEMM exposes both W4A8 (FP4 weights with UE8M0 K32 scales) and W8A8
-(FP8 E4M3 weights with one FP32 scale per output channel, FP8 E4M3 activations
-with one FP32 scale per token).  The W8A8 path is the format-aligned
-comparison for native per-channel FP8:
+DeepGEMM exposes both W4A8 (signed INT4 weights with one FP32 scale per output
+channel, INT8 activations with one FP32 scale per token) and W8A8 (FP8 E4M3
+weights with one FP32 scale per output channel, FP8 E4M3 activations with one
+FP32 scale per token).  In the installed wheel the W4A8 mode runs the unified
+multi-kernel flow (`decode=0`), while the fused decode-phased kernel is
+W8A8-only; that is why W4A8 is slower than W8A8 phased at 8-32 tokens despite
+its smaller weight stream.  The W8A8 path is the format-aligned comparison for
+native per-channel FP8:
 
 | 192-expert FP8 path | cosine | latency |
 | --- | --- | --- |

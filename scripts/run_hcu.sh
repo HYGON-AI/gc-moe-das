@@ -10,7 +10,7 @@ shift
 suffix=
 precision=_w4a8
 eco=
-backend=${GC_MOE_HCU_BACKEND:-deepgemm}
+backend=${GC_MOE_HCU_BACKEND:-native}
 while true; do
     case "${1:-}" in
         --shared) suffix=_se ;;

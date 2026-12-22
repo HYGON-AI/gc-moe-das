@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from gc_moe import (get_symm_buffer_for_gc_moe_hcu, hcu_eplb_plan, hcu_eplb_shard,
                     hcu_fp4_fp4_gc_moe, hcu_fp8_fp4_gc_moe)
+from gc_moe.impls.hcu.backend import selected_backend
 from gc_moe.layout.hcu_gc_moe import (code4_enabled, mxfp4_enabled,
                                     mxfp4_to_u4_pair,
                                     pack_hcu_code4_weights,
@@ -65,6 +66,7 @@ def main(*, routed_precision, shared=False):
     x, ids, weights, routed, shared_weights, shared_x = workload(
         rank, ranks, args.capacity, geometry, shared=shared,
         routing=args.routing)
+    native = selected_backend() == 'native'
     grouped = args.routed_fp8_group
     eplb_extra = args.eplb_extra
     eplb_meta = None
@@ -92,24 +94,21 @@ def main(*, routed_precision, shared=False):
     if grouped:
         if grouped != 128:
             raise ValueError('grouped FP8 routed weights support K128 only')
-        if os.environ.get('GC_MOE_HCU_BACKEND', 'deepgemm') != 'native':
+        if not native:
             raise ValueError('grouped FP8 routed weights need the native backend')
         packed = _grouped_pack(routed, grouped)
+    elif native and code4_enabled():
+        packed = pack_hcu_code4_weights(routed_packed[0], routed_packed[1])
+    elif native and mxfp4_enabled():
+        # Native default: keep the checkpoint's MXFP4 K32 block scales.
+        packed = pack_hcu_weights_from_mxfp4(routed_packed[0], routed_packed[1])
     else:
-        if code4_enabled():
-            packed = pack_hcu_code4_weights(routed_packed[0], routed_packed[1])
-        elif mxfp4_enabled():
-            packed = pack_hcu_weights_from_mxfp4(routed_packed[0], routed_packed[1])
-        else:
-            # The FP8 path requantizes the MXFP4 source to per-channel E4M3;
-            # the other formats pack the nibbles directly, so skip the large
-            # float dequantisation buffers there.
-            pack_codes1, pack_scales1 = mxfp4_to_u4_pair(routed_packed[0])
-            pack_codes2, pack_scales2 = mxfp4_to_u4_pair(routed_packed[1])
-            packed = pack_hcu_weights_from_u4((pack_codes1, pack_scales1),
-                                              (pack_codes2, pack_scales2),
-                                              capacity=args.capacity)
-            del pack_codes1, pack_scales1, pack_codes2, pack_scales2
+        codes1, scales1 = mxfp4_to_u4_pair(routed_packed[0])
+        codes2, scales2 = mxfp4_to_u4_pair(routed_packed[1])
+        packed = pack_hcu_weights_from_u4((codes1, scales1),
+                                          (codes2, scales2),
+                                          capacity=args.capacity)
+        del codes1, scales1, codes2, scales2
     del routed_packed, routed
     workspace = get_symm_buffer_for_gc_moe_hcu(
         group, num_physical, args.capacity, topk, hidden, intermediate,
